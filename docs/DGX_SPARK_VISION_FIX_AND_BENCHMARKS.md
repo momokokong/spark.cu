@@ -1,0 +1,91 @@
+# DGX Spark (`GB10 sm_121a`) Pixtral Vision OCR Fix & NemoChonk-Nano-95B Heretic Benchmarks
+
+[繁體中文](#繁體中文說明) | [English](#english) | [Hugging Face Prebuilt Binary & Card](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v7-DGX-Spark) | [Upstream `andginja/spark.cu`](https://github.com/andginja/spark.cu)
+
+---
+
+<a name="繁體中文說明"></a>
+## 繁體中文說明
+
+本文件記錄在**單台 NVIDIA DGX Spark（`GB10 Blackwell sm_121a`，ARM64 `aarch64`，CUDA `13.1.115`，128 GB 統一記憶體）** 上，實測與修復 [`andginja/spark.cu`](https://github.com/andginja/spark.cu) `v7`（commit `b4737c7ad3`）執行 `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` + `3-Tap EAGLE-3 (blackfrost)` 時的**寬版截圖 OCR 殘缺與多圖漏看 Bug**，並附上同硬體四組推論架構實測對比。
+
+### 一、三大根因與修補方案（branch: `fix/pixtral-vision-ocr-multimodal`）
+
+1. **Bug #1（致命根因 — 多模態 `kv_pos`／`prompt_tokens` 遭截斷與覆寫）**
+   - `http_server.cpp` 預編碼階段每張圖片僅佔 2 個 placeholder token（`[IMG] [IMG_END]`），使 `860×335` 截圖的 `req.prompt_ids.size()` 僅約 `35`。
+   - `NemoChonkBatchBackend::prefill_slot()`（`src/main.cpp`）將圖片展開為完整網格 `T_full`（單圖 `419`、雙同圖 `797`、異圖組合 `501`）並預填 KV，但未將 `T_full` 回傳給 `ContinuousBatchScheduler`。
+   - 排程器（`src/scheduler.cpp`）因此把 `slot.desc.kv_pos` 錯設為 `35`，直接截斷第 1 列之後的視覺 token 與第 2 張圖，解碼時甚至覆寫 KV `35+` 位置。
+   - **修法**：於 `PrefillResult` 新增 `effective_prompt_tokens`（`src/scheduler.hpp`），由 `src/main.cpp` 填入 `T_full`，並由 `src/scheduler.cpp` 優先採用。
+
+2. **Bug #2（前處理誤差 — `INTER_AREA` 取代官方 `cv2.INTER_CUBIC`）**
+   - `src/image_decode.hpp` 原先採用 `INTER_AREA`，而官方 `mistral_common.tokens.tokenizers.image.transform_image` 與 Basalt 皆使用 `cv2.INTER_CUBIC`（`a = -0.75`，clamped border，FP32 pixels）；在非 28 倍數的 `860×335` 截圖上單獨即造成 `cos = 0.9565` 漂移。
+   - **修法**：替換為精確 `cv2.INTER_CUBIC` 可分離縮放（與 `mistral_common` 參考誤差 `max_abs = 1.67e-6`）。
+
+3. **Bug #3（數值精度 — ViT 30 層 `BF16` 殘差串流與 `BF16` `patch_conv` 累積誤差）**
+   - `src/vision.cu` 原先將 `patch_conv` 與 30 層 ViT 殘差串流維持在 `BF16`，累積造成額外 `cos = 0.984–0.991` 漂移。
+   - **修法**：比照 Basalt `vision.cpp`，將 `patch_conv`（僅額外佔 `4.82 MB` FP32）與殘差串流 `d_x` 全部升為 `FP32`（`im2patches_f32_kernel` + `f32_gemm_nt` + `bf16_gemm_nt_f32out` + `rms_norm_f32_to_{f32,bf16}_kernel`）。
+
+### 二、修復前後實測對比（寬版 `860×335` RGBA 截圖與雙圖）
+
+| 驗證指標 | 修復前（`v7` 原版） | 修復後（`Zero-File`） | 修復後（`3-Tap EAGLE-3 blackfrost`） |
+|---|---:|---:|---:|
+| `--verify-vision` vs PyTorch FP32 Golden | `cos=0.95175`（`973.22 ms`） | **`cos=0.99523`**（`678.96 ms`） | 同左（共用 `vision.cu`） |
+| `vision_single` `prompt_tokens` | ~`34–47`（截斷） | **`419`** | **`419`** |
+| 寬版截圖 OCR（`t=0.0`） | ❌ 殘缺錯字 | **✅ 10/10 關鍵詞零遺漏**（`6.39s`） | **✅ 10/10 關鍵詞零遺漏**（`6.21s`） |
+| 雙同圖比對（`adjacent_2`） | `Zero-File` ❌ 誤稱僅 1 張圖 | **✅ `ptok=797` 正確相同**（`1.94s`） | **✅ `ptok=797` 正確相同**（`2.15s`） |
+| 雙異圖比對（紅圓 + 寬版截圖） | — | **✅ `ptok=501` 雙圖皆精確辨識**（`5.44s`） | **✅ `ptok=501` 雙圖皆精確辨識**（`4.66s`） |
+| OpenClaw 線格式 OCR（`t=1.0, min_p=0.005`） | ❌ 殘缺錯字 | **✅ `ptok=419` 完整通過**（`6.15s`） | **✅ `ptok=419` 完整通過**（`6.87s`） |
+| 官方 `test_parity.py` Vision QA（`224×224`） | `709–756 ms`（`ptok=34`） | **`547 ms`**（**`ptok=104`**） | **`551 ms`**（**`ptok=104`**） |
+| Vision 後解碼速度 | `62.98 / 66.44 tok/s` | `62.20 tok/s` | **`64.93 tok/s`** |
+
+### 三、單台 DGX Spark 四引擎同場基準對比（`NemoChonk-Nano-95B-A7B-Heretic`）
+
+| 指標 | **`spark.cu v7` + 3-Tap (`blackfrost`)** | **`spark.cu v7` Zero-File** | Basalt `main` (`6e8f36f1d3`, `spec=4`) | `sojufx_heretic_nvfp4` (`m=0.65/0.72`) |
+|---|---:|---:|---:|---:|
+| 冷啟動時間（含 Vision） | `50s`（載入 `39.4s`） | `48s`（載入 `38.4s`） | `10.4s`（就緒 `22s`） | `156–161s` |
+| KV 池／單次上限 | `2,097,152`（`max_seq=262144`） | `2,097,152`（`max_seq=262144`） | `8 × 262,144`（`fp8`） | `3.44M`（`m=0.65`） |
+| `MemAvailable` 安全餘裕 | `28.9–33.3 GiB` | `29.8–33.3 GiB` | `49.5–52.8 GiB` | `26.6–27.6 GiB`（`m=0.65`） |
+| 繁中散文 `low` / `high`（`t=0`） | `61.50` / **`71.22 tok/s`** | **`65.48`** / `59.78 tok/s` | `43.51` / `43.16 tok/s` | `56.71` / `58.40 tok/s`（截斷） |
+| 程式 `code_low`（`t=0`） | `68.39 tok/s`（峰值 `73.72`） | `69.49 tok/s` | `54.03 tok/s` | **`73.37 tok/s`** |
+| Prefill 8K / 32K（中文長文） | **`4,564` / `4,299 tok/s`** | **`4,609` / `4,337 tok/s`** | `2,831` / `2,958 tok/s` | `3,641` / `3,516 tok/s` |
+| Prefix Cache（~`5.7K`） | **`6.98x`**（`1.43s → 0.20s`） | **`6.99x`**（`1.41s → 0.20s`） | — | `5.63x`（`5120/5725`） |
+| 併發 `C2 / C4 / C8`（`t=0`） | `87.08 / 133.24 / 186.22` | `90.34 / 131.81 / 185.54` | `73.72 / 111.55 / —` | **`107.17 / 160.83 / 199.61`** |
+| OpenClaw 線格式（`t=1.0, min_p=0.005`） | **✅ 全過**（`oc_code_exec` 通過 / `unc 3/3`） | **✅ 全過**（`77.15 tok/s` 過 3 測 / `unc 3/3`） | ✅ 全過 | ❌ `[THINK]` 失控截斷 |
+| `Tech2Wild C1` 中位數 | **`99.4 tok/s`**（`json 114.1`） | `94.7 tok/s`（`json 112.9`） | — | — |
+
+---
+
+<a name="english"></a>
+## English
+
+This document summarizes three root-cause fixes for Pixtral Vision wide-screenshot OCR and multi-image handling in [`andginja/spark.cu`](https://github.com/andginja/spark.cu) `v7` (commit `b4737c7ad3`) tested on a **single NVIDIA DGX Spark (`GB10 sm_121a`, `aarch64`, CUDA `13.1.115`, 128 GB unified memory)** with `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` and `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`.
+
+### Root Causes & Fixes (`fix/pixtral-vision-ocr-multimodal`)
+
+1. **Multimodal `kv_pos` / `prompt_tokens` truncation in scheduler (`src/scheduler.hpp`, `src/main.cpp`, `src/scheduler.cpp`)**:
+   - `http_server.cpp` emits placeholder `[IMG] [IMG_END]` tokens (~35 tokens total for an `860×335` screenshot), while `NemoChonkBatchBackend::prefill_slot()` expands them to the real grid length `T_full` (`419` for 1 screenshot, `797` for 2 screenshots, `501` for 1 square + 1 wide screenshot).
+   - Previously `PrefillResult` did not propagate `T_full`, so the scheduler initialized `kv_pos = 35` — truncating attention after Row 1 of the image (dropping remaining rows and second images) and overwriting KV slots `35+` during decode.
+   - **Fix**: Added `effective_prompt_tokens` to `PrefillResult` and populated it with `T_full`.
+2. **`INTER_AREA` vs official `cv2.INTER_CUBIC` (`src/image_decode.hpp`)**:
+   - Replaced `build_inter_area_1d` with exact OpenCV `INTER_CUBIC` (`a = -0.75`, clamped border, FP32 pixels) matching `mistral_common.transform_image` (`max_abs = 1.67e-6`, eliminating the `cos = 0.9565` preprocessing drift on non-28-aligned images).
+3. **`BF16` vs `FP32` ViT `patch_conv` and residual stream (`src/vision.cu`)**:
+   - Widened `patch_conv` (`+4.82 MB` FP32) and the 30-layer ViT residual stream `d_x` to `FP32` (matching Basalt `vision.cpp`), lifting `--verify-vision` on a real `860×335` RGBA screenshot from **`cos = 0.95175` (`973 ms`) → `cos = 0.99523` (`679 ms`)**, and fixing live `test_parity.py` Vision QA to **`547–551 ms` (`prompt_tokens = 104` vs broken `34`)**.
+
+### Quick Build & Launch
+
+```bash
+git clone -b main https://github.com/momokokong/spark.cu.git
+cd spark.cu
+make -j engine
+
+# Recommended: Heretic + 3-Tap EAGLE-3 (Blackfrost) + 2M KV pool / 262K max_seq
+./build/spark-cu \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Heretic \
+  --serve --host 127.0.0.1 --port 8888 \
+  --preset v7-lossless --mtp 3 --batch-mtp 2 \
+  --max-batch 8 --max-seq 262144 --kv-tokens 2097152 \
+  --eagle3-mtp /path/to/eagle3_v7_blackfrost_wild_full3600.safetensors
+```
+
+Patch file: [`patches/spark_cu_vision_fix.patch`](../patches/spark_cu_vision_fix.patch)  
+Sanitized benchmark JSONs: [`benchmarks/results_dgx_spark_heretic/`](../benchmarks/results_dgx_spark_heretic/)
