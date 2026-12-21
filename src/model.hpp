@@ -65,7 +65,8 @@ struct EngineOptions {
     int prefix_cache_slots = 32;     // Max prefix snapshots (lazy-allocated, ~27 MiB/slot GDP + shared KV pages)
     DraftHeadMode draft_head = DraftHeadMode::None; // Fast quantized draft LM head for MTP steps + exact rescore
     std::vector<int32_t> draft_shortlist_ids;       // Optional tiered vocab permutation (Band 0: ASCII+Latin+Punct, Band 1: full UTF-8)
-    int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct) when draft_shortlist_ids covers full 262K!
+    int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct+CJK+Sym+Emoji) when draft_shortlist_ids covers full 262K!
+    int draft_shortlist_mtp_size = 0;               // Number of Band 0 hot rows for MTP (Top-65K ASCII/Latin + 100% CJK/Symbols/Emoji)
     int draft_vocab_size = 0;        // 0 = full shortlist/262K; 32768|65536 = super-hot Tekken frequency shortlist!
     bool load_mtp = true;            // Load MTP-3 drafter weights
     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
@@ -767,6 +768,7 @@ private:
     // Fast quantized Draft LM Head (MXFP4, W2-g64, or INT4-g32; full 262K OR 123.7K ASCII+Special shortlist!)
     int draft_vocab_size_ = 0;
     int draft_shortlist_band0_size_ = 0;
+    int draft_shortlist_mtp_size_ = 0;
     int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if unpermuted full 262K)
     uint8_t* d_draft_mxfp4_w_ = nullptr;      // [draft_vocab_size_, 1536]
     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
@@ -1092,7 +1094,13 @@ private:
         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
         if (!allow_shortlist) return Vd;
         const int base = trunk_w2_scan_rows(true);
-        return (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
+        if (opts_.draft_vocab_size > 0) {
+            const int target = (draft_shortlist_mtp_size_ > 0)
+                ? std::max(opts_.draft_vocab_size, draft_shortlist_mtp_size_)
+                : opts_.draft_vocab_size;
+            return std::min(base, target);
+        }
+        return base;
     }
     void emit_draft_head_argmax_on_stream(const __nv_bfloat16* d_h_row, bool use_cs, bool allow_shortlist = true);
     void emit_draft_head_top2_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
