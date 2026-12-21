@@ -1081,6 +1081,7 @@ public:
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
             res.cached_prefix_tokens = cached_prefix;
+            res.effective_prompt_tokens = T_full;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {

@@ -68,12 +68,11 @@ inline std::string cublas_err_str(const char* what, cublasStatus_t s) {
 // CUDA Kernels
 // =============================================================================
 
-// Convert normalized CHW FP32 [3, H_p*P, W_p*P] -> flattened BF16 patches [H_p*W_p, 3*P*P]
-// Order matches Conv2d weight [out_c, 3, P, P] flattened as [out_c, 3*P*P]:
-//   patch_idx = pr * W_p + pc, col = c * (P*P) + dy * P + dx
-__global__ void im2patches_bf16_kernel(
+// Convert normalized CHW FP32 [3, H_p*P, W_p*P] -> flattened FP32 patches [H_p*W_p, 3*P*P]
+// Keeping pixels & patch_conv in FP32 matches Basalt & mistral_common/PyTorch reference!
+__global__ void im2patches_f32_kernel(
     const float* __restrict__ chw,
-    __nv_bfloat16* __restrict__ patches,
+    float* __restrict__ patches,
     int patch_h, int patch_w,
     int patch_size, int num_channels) {
 
@@ -100,38 +99,35 @@ __global__ void im2patches_bf16_kernel(
     const int y = pr * patch_size + dy;
     const int x = pc * patch_size + dx;
 
-    const float val = chw[static_cast<size_t>(c) * plane +
-                          static_cast<size_t>(y) * static_cast<size_t>(img_w) +
-                          static_cast<size_t>(x)];
-    patches[idx] = __float2bfloat16(val);
+    patches[idx] = chw[static_cast<size_t>(c) * plane +
+                       static_cast<size_t>(y) * static_cast<size_t>(img_w) +
+                       static_cast<size_t>(x)];
 }
 
-// Exact FP32 RMSNorm: y[t, d] = bf16(float(x[t, d]) * inv_rms * float(w[d]))
-// One block (256 threads) per token row.
-__global__ void rms_norm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
+// Exact FP32 RMSNorm (FP32 input -> FP32 output): y[t, d] = x[t, d] * inv_rms * float(w[d])
+__global__ void rms_norm_f32_to_f32_kernel(
+    const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ y,
+    float* __restrict__ y,
     int n_tokens, int dim, float eps) {
 
     const int row = blockIdx.x;
     if (row >= n_tokens) return;
 
-    const __nv_bfloat16* x_row = x + static_cast<size_t>(row) * dim;
-    __nv_bfloat16* y_row = y + static_cast<size_t>(row) * dim;
+    const float* x_row = x + static_cast<size_t>(row) * dim;
+    float* y_row = y + static_cast<size_t>(row) * dim;
 
     float local_ss = 0.0f;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        float v = __bfloat162float(x_row[d]);
+        float v = x_row[d];
         local_ss += v * v;
     }
 
-    // Warp reduction
     for (int offset = 16; offset > 0; offset >>= 1) {
         local_ss += __shfl_xor_sync(0xFFFFFFFFu, local_ss, offset);
     }
 
-    __shared__ float warp_ss[8]; // 256 / 32 = 8 warps
+    __shared__ float warp_ss[8];
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     if (lane_id == 0) warp_ss[warp_id] = local_ss;
@@ -151,10 +147,69 @@ __global__ void rms_norm_bf16_kernel(
 
     const float inv_rms = warp_ss[0];
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        float v = __bfloat162float(x_row[d]);
+        float v = x_row[d];
+        float g = __bfloat162float(w[d]);
+        y_row[d] = v * inv_rms * g;
+    }
+}
+
+// Exact FP32 RMSNorm (FP32 input -> BF16 output): y[t, d] = bf16(x[t, d] * inv_rms * float(w[d]))
+__global__ void rms_norm_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int n_tokens, int dim, float eps) {
+
+    const int row = blockIdx.x;
+    if (row >= n_tokens) return;
+
+    const float* x_row = x + static_cast<size_t>(row) * dim;
+    __nv_bfloat16* y_row = y + static_cast<size_t>(row) * dim;
+
+    float local_ss = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float v = x_row[d];
+        local_ss += v * v;
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_ss += __shfl_xor_sync(0xFFFFFFFFu, local_ss, offset);
+    }
+
+    __shared__ float warp_ss[8];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    if (lane_id == 0) warp_ss[warp_id] = local_ss;
+    __syncthreads();
+
+    float total_ss = 0.0f;
+    if (warp_id == 0) {
+        total_ss = (lane_id < 8) ? warp_ss[lane_id] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            total_ss += __shfl_xor_sync(0xFFFFFFFFu, total_ss, offset);
+        }
+        if (lane_id == 0) {
+            warp_ss[0] = 1.0f / sqrtf(total_ss / static_cast<float>(dim) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = warp_ss[0];
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float v = x_row[d];
         float g = __bfloat162float(w[d]);
         y_row[d] = __float2bfloat16(v * inv_rms * g);
     }
+}
+
+__global__ void f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    __nv_bfloat16* __restrict__ y,
+    size_t n_elems) {
+
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_elems) return;
+    y[idx] = __float2bfloat16(x[idx]);
 }
 
 // Precompute Pixtral 2D RoPE cos/sin tables [n_patches, head_dim / 2] FP32.
@@ -476,6 +531,52 @@ inline cublasStatus_t bf16_gemm_nt(
         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
+// Row-major exact FP32 GEMM (no TF32 rounding; matches Basalt v.patch_embd FP32 path)
+inline cublasStatus_t f32_gemm_nt(
+    cublasHandle_t handle,
+    int M, int N, int K,
+    const float* X, // [M, K] row-major FP32
+    const float* W, // [N, K] row-major FP32
+    float* Y,       // [M, N] row-major FP32
+    float alpha = 1.0f,
+    float beta = 0.0f) {
+
+    return cublasGemmEx(
+        handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        W, CUDA_R_32F, K,
+        X, CUDA_R_32F, K,
+        &beta,
+        Y, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT);
+}
+
+// Row-major BF16 GEMM with FP32 output/accumulation (matches exact PyTorch/Basalt FP32 residual stream)
+inline cublasStatus_t bf16_gemm_nt_f32out(
+    cublasHandle_t handle,
+    int M, int N, int K,
+    const __nv_bfloat16* X, // [M, K] row-major
+    const __nv_bfloat16* W, // [N, K] row-major
+    float* Y,               // [M, N] row-major FP32
+    float alpha = 1.0f,
+    float beta = 0.0f) {
+
+    return cublasGemmEx(
+        handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        W, CUDA_R_16BF, K,
+        X, CUDA_R_16BF, K,
+        &beta,
+        Y, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 } // namespace
 
 // =============================================================================
@@ -602,6 +703,7 @@ struct PixtralVisionEncoder::Impl {
     const __nv_bfloat16* patch_merge_w = nullptr;        // [2048, 8192]
     const __nv_bfloat16* adapter_w_in = nullptr;         // [3072, 2048]
     const __nv_bfloat16* adapter_w_out = nullptr;        // [3072, 3072]
+    float* d_patch_conv_f32 = nullptr;                   // [2048, 588] widened FP32 (~4.82 MB)
 
     // Lazily grown reusable GPU scratch arena + pinned H2D staging buffer
     uint8_t* d_scratch = nullptr;
@@ -629,6 +731,10 @@ struct PixtralVisionEncoder::Impl {
             cudaFree(d_scratch);
             d_scratch = nullptr;
             scratch_bytes = 0;
+        }
+        if (d_patch_conv_f32) {
+            cudaFree(d_patch_conv_f32);
+            d_patch_conv_f32 = nullptr;
         }
         if (d_weights_arena) {
             cudaFree(d_weights_arena);
@@ -820,6 +926,29 @@ bool PixtralVisionEncoder::load(const SafetensorsLoader& loader,
             impl_->release();
             return false;
         }
+        if (s.name == "vision_encoder.patch_conv.weight") {
+            const size_t n_elem = static_cast<size_t>(cfg.hidden_size) * static_cast<size_t>(cfg.patch_dim());
+            const size_t f32_bytes = n_elem * sizeof(float);
+            std::vector<float> patch_f32(n_elem);
+            const uint16_t* src_u16 = reinterpret_cast<const uint16_t*>(s.tv->data);
+            for (size_t i = 0; i < n_elem; ++i) {
+                uint32_t u = static_cast<uint32_t>(src_u16[i]) << 16;
+                std::memcpy(&patch_f32[i], &u, 4);
+            }
+            cudaError_t ce2 = cudaMalloc(&impl_->d_patch_conv_f32, f32_bytes);
+            if (ce2 != cudaSuccess) {
+                if (err) *err = cuda_err_str("vision patch_conv_f32 cudaMalloc", ce2);
+                impl_->release();
+                return false;
+            }
+            ce2 = cudaMemcpy(impl_->d_patch_conv_f32, patch_f32.data(), f32_bytes, cudaMemcpyHostToDevice);
+            if (ce2 != cudaSuccess) {
+                if (err) *err = cuda_err_str("vision patch_conv_f32 cudaMemcpy", ce2);
+                impl_->release();
+                return false;
+            }
+            impl_->weights_bytes += f32_bytes;
+        }
         loader.advise_dontneed_tensor(*s.tv);
         *(s.dst_ptr) = reinterpret_cast<const __nv_bfloat16*>(dst);
     }
@@ -918,9 +1047,9 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
     };
 
     const size_t chw_bytes     = expected_chw * sizeof(float);
-    const size_t patches_bytes = static_cast<size_t>(N_patches) * patch_dim * sizeof(__nv_bfloat16);
+    const size_t patches_bytes = static_cast<size_t>(N_patches) * patch_dim * sizeof(float);
     const size_t rope_bytes    = static_cast<size_t>(N_patches) * half_dim * sizeof(float);
-    const size_t x_bytes       = static_cast<size_t>(N_patches) * D * sizeof(__nv_bfloat16);
+    const size_t x_bytes       = static_cast<size_t>(N_patches) * D * sizeof(float);
     const size_t norm_elems    = std::max(static_cast<size_t>(N_patches) * D,
                                           static_cast<size_t>(n_tokens) * D_txt);
     const size_t norm_bytes    = norm_elems * sizeof(__nv_bfloat16);
@@ -951,10 +1080,10 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
 
     uint8_t* base = impl_->d_scratch;
     float* d_chw           = reinterpret_cast<float*>(base + off_chw);
-    __nv_bfloat16* d_patch = reinterpret_cast<__nv_bfloat16*>(base + off_patches);
+    float* d_patch         = reinterpret_cast<float*>(base + off_patches);
     float* d_cos           = reinterpret_cast<float*>(base + off_cos);
     float* d_sin           = reinterpret_cast<float*>(base + off_sin);
-    __nv_bfloat16* d_x     = reinterpret_cast<__nv_bfloat16*>(base + off_x);
+    float* d_x             = reinterpret_cast<float*>(base + off_x);
     __nv_bfloat16* d_norm  = reinterpret_cast<__nv_bfloat16*>(base + off_norm);
     __nv_bfloat16* d_buf_a = reinterpret_cast<__nv_bfloat16*>(base + off_buf_a);
     __nv_bfloat16* d_buf_b = reinterpret_cast<__nv_bfloat16*>(base + off_buf_b);
@@ -981,23 +1110,24 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
                    "vision H2D chw_norm", err);
     CHONK_CUDA_RET(cudaEventRecord(impl_->h2d_done, stream), "vision h2d_done record", err);
 
-    // 2. Patchify [3, H_p*14, W_p*14] -> [N_patches, 588] BF16
+    // 2. Patchify [3, H_p*14, W_p*14] FP32 -> [N_patches, 588] FP32
     {
         const size_t total = static_cast<size_t>(N_patches) * patch_dim;
         const int threads = 256;
         const int blocks = static_cast<int>((total + threads - 1) / threads);
-        im2patches_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        im2patches_f32_kernel<<<blocks, threads, 0, stream>>>(
             d_chw, d_patch, H_p, W_p, P, C);
     }
 
-    // 3. patch_conv GEMM: [N_patches, 588] @ [2048, 588]^T -> d_norm [N_patches, 2048]
-    CHONK_CUBLAS_RET(bf16_gemm_nt(impl_->cublas, N_patches, D, patch_dim,
-                                  d_patch, impl_->patch_conv, d_norm, 1.0f, 0.0f),
+    // 3. patch_conv GEMM (exact FP32): [N_patches, 588] @ [2048, 588]^T -> d_patch_out [N_patches, 2048] FP32
+    float* d_patch_out = reinterpret_cast<float*>(d_buf_a);
+    CHONK_CUBLAS_RET(f32_gemm_nt(impl_->cublas, N_patches, D, patch_dim,
+                                 d_patch, impl_->d_patch_conv_f32, d_patch_out, 1.0f, 0.0f),
                      "vision patch_conv GEMM", err);
 
-    // 4. ln_pre RMSNorm: d_norm -> d_x [N_patches, 2048]
-    rms_norm_bf16_kernel<<<N_patches, 256, 0, stream>>>(
-        d_norm, impl_->ln_pre, d_x, N_patches, D, cfg.norm_eps);
+    // 4. ln_pre RMSNorm: d_patch_out (FP32) -> d_x [N_patches, 2048] (FP32 residual stream)
+    rms_norm_f32_to_f32_kernel<<<N_patches, 256, 0, stream>>>(
+        d_patch_out, impl_->ln_pre, d_x, N_patches, D, cfg.norm_eps);
 
     // 5. Precompute 2D RoPE cos/sin tables once for all 30 ViT layers
     {
@@ -1031,8 +1161,8 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = impl_->layers[static_cast<size_t>(l)];
 
-        // 6a. attention_norm: d_x -> d_norm
-        rms_norm_bf16_kernel<<<N_patches, 256, 0, stream>>>(
+        // 6a. attention_norm: d_x (FP32) -> d_norm (BF16)
+        rms_norm_f32_to_bf16_kernel<<<N_patches, 256, 0, stream>>>(
             d_x, lw.attn_norm, d_norm, N_patches, D, cfg.norm_eps);
 
         // 6b. Q, K, V projections
@@ -1051,13 +1181,13 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
         vit_flash_attn_d128_bf16_kernel<<<fa_grid, fa_block, 0, stream>>>(
             d_q, d_k, d_v, d_attn_out, N_patches, n_heads, attn_scale);
 
-        // 6e. Output projection + residual add: d_x += d_attn_out @ Wo^T
-        CHONK_CUBLAS_RET(bf16_gemm_nt(impl_->cublas, N_patches, D, D,
-                                      d_attn_out, lw.wo, d_x, 1.0f, 1.0f),
+        // 6e. Output projection + FP32 residual add: d_x += d_attn_out @ Wo^T
+        CHONK_CUBLAS_RET(bf16_gemm_nt_f32out(impl_->cublas, N_patches, D, D,
+                                             d_attn_out, lw.wo, d_x, 1.0f, 1.0f),
                          "vision wo GEMM", err);
 
-        // 6f. ffn_norm: d_x -> d_norm
-        rms_norm_bf16_kernel<<<N_patches, 256, 0, stream>>>(
+        // 6f. ffn_norm: d_x (FP32) -> d_norm (BF16)
+        rms_norm_f32_to_bf16_kernel<<<N_patches, 256, 0, stream>>>(
             d_x, lw.ffn_norm, d_norm, N_patches, D, cfg.norm_eps);
 
         // 6g. SwiGLU FFN: gate = d_norm @ W1^T, up = d_norm @ W3^T
@@ -1069,19 +1199,22 @@ bool PixtralVisionEncoder::encode_preprocessed(const PreprocessedImage& prep,
         // 6h. d_gate = silu(d_gate) * d_up
         swiglu_inplace_bf16_kernel<<<ffn_blocks, 256, 0, stream>>>(d_gate, d_up, ffn_total);
 
-        // 6i. Down projection + residual add: d_x += d_gate @ W2^T
-        CHONK_CUBLAS_RET(bf16_gemm_nt(impl_->cublas, N_patches, D, D_ff,
-                                      d_gate, lw.w2, d_x, 1.0f, 1.0f),
+        // 6i. Down projection + FP32 residual add: d_x += d_gate @ W2^T
+        CHONK_CUBLAS_RET(bf16_gemm_nt_f32out(impl_->cublas, N_patches, D, D_ff,
+                                             d_gate, lw.w2, d_x, 1.0f, 1.0f),
                          "vision w2 GEMM", err);
     }
 
     // 7. Pre-projector RMSNorm (BEFORE PatchMerger! pixtral.py:719-735)
-    const __nv_bfloat16* d_pre_merge = d_x;
     if (cfg.add_pre_mm_projector_layer_norm && impl_->pre_mm_proj_norm != nullptr) {
-        rms_norm_bf16_kernel<<<N_patches, 256, 0, stream>>>(
+        rms_norm_f32_to_bf16_kernel<<<N_patches, 256, 0, stream>>>(
             d_x, impl_->pre_mm_proj_norm, d_norm, N_patches, D, cfg.norm_eps);
-        d_pre_merge = d_norm;
+    } else {
+        const size_t total = static_cast<size_t>(N_patches) * D;
+        const int blocks = static_cast<int>((total + 255) / 256);
+        f32_to_bf16_kernel<<<blocks, 256, 0, stream>>>(d_x, d_norm, total);
     }
+    const __nv_bfloat16* d_pre_merge = d_norm;
 
     // 8. Spatial PatchMerger: channel-major 2x2 unfold -> [n_tokens, 8192] in d_buf_a
     {
