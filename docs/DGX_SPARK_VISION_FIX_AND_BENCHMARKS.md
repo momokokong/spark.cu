@@ -129,3 +129,68 @@ Sanitized benchmark JSONs: [`benchmarks/results_dgx_spark_heretic/`](../benchmar
 ### English Summary
 
 Added a 4-segment CJK / Symbol / Emoji-aware Band 0 permutation for the full-262K tiered W2 LM head (`patches/spark_cu_cjk_band0.patch`), ordering `[top-65K Latin/ASCII] + [all CJK/symbols/emoji/UTF-8 pieces] + [remaining Latin] + [other Unicode fallback]`. On `gx10-65a9` (`v7-lossless + 3-Tap EAGLE-3 blackfrost`), `Band 0 = 156,546` (`-40.3%`) and `MTP hot = 80,939` (`-69.1%`), lifting Traditional Chinese OpenClaw + Emoji by **`+11.4%`** (`58.59 → 65.29 tok/s`), `zh_code_t1` by **`+10.4%`** (`67.92 → 74.97 tok/s`), and 4-stream concurrent `conc_4_zh` by **`+11.9%`** (`96.44 → 107.95 agg tok/s`) with **`Tech2Wild C1 = 101.4 tok/s`** and `4/4` Pixtral Vision OCR pass. `en_code_t0` remained byte-identical (`677/677`). A/B testing `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`--quant-dflash int4 --dflash-block 8`) on `Heretic` + Traditional Chinese yielded only `11.4%` acceptance and `-32%` to `-38%` C1 speed vs `3-Tap EAGLE-3`.
+
+---
+
+<a name="zhtw-openclaw-eagle3-drafter"></a>
+## 繁體中文／English：雙 DGX Spark 自訓 `Heretic` + 繁中 + OpenClaw Tool Calling `3-Tap EAGLE-3` 草稿
+
+- **Hugging Face 權重下載**：[`momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW)（`eagle3_v7_heretic_zhtw_oc.safetensors`，`210 MB`，`25` tensors，SHA-256：`64a6402e5509cba68dcdfcb7c4144fe4e8fd337affbcad0011805130dfd591b6`，`0.0000` Trunk KL delta）
+- **訓練管線**：[`tools/gen_onpolicy_zhtw_oc.py`](../tools/gen_onpolicy_zhtw_oc.py)（雙機 `3,200` 筆 × `512` tok = `1.64M` tok，`35% zh-TW / 20% ToolCall / 20% Code+SQL+JSON / 15% EN / 10% Multilingual`，`[THINK]=69.66%`、`tc_seqs=657`）→ `--dump-teacher-3tap`（`CHE30002`, `30.4 GB`）→ [`tools/train_eagle3_v7_ddp.py`](../tools/train_eagle3_v7_ddp.py)（2× DGX Spark GB10 RoCE v2 NCCL DDP，warm-start 自 `eagle3_v7_blackfrost_wild_full3600.safetensors`，`bs=8 x accum=1 x world=2`，3 epochs `573` 步，`65.9m`，`peak=20.9 GB`／台）
+
+### Held-out 驗證 `E[L]`（`74,892` anchors）
+
+| 領域 | `blackfrost` `a0` → 新版 `a0` | `blackfrost` `E[L]@K3` → 新版 `E[L]@K3` | 提升幅度 |
+|---|---:|---:|---:|
+| **`ToolCall`** | `22.3%` → **`51.1%`**（`+28.8 pt`） | `1.340` → **`2.005`** | **`+49.6%`** |
+| **`zh-TW`** | `49.9%` → **`68.2%`**（`+18.3 pt`） | `1.909` → **`2.492`** | **`+30.5%`** |
+| `French/Multilingual` | `62.4%` → **`71.8%`** | `2.217` → **`2.606`** | `+17.5%` |
+| `English` | `59.9%` → **`67.9%`** | `2.166` → **`2.465`** | `+13.8%` |
+| `Code` | `62.2%` → **`68.2%`** | `2.236` → **`2.465`** | `+10.2%` |
+| `JSON/Math` | `69.1%` → **`75.2%`** | `2.479` → **`2.732`** | `+10.2%` |
+| **`OVERALL`** | `50.2%` → **`65.7%`** | `1.952` → **`2.421`**（`K5: 2.124 → 2.829`） | **`+24.0%`** |
+
+### 實機 A/B 基準（Run 0 基準 vs Run 1 CJK Band 0 vs Run 3 自訓草稿）
+
+| 測試項目 | Run 0（原基準） | Run 1（CJK Band 0 + `blackfrost`） | **Run 3（CJK Band 0 + `zh-TW/OC`）** | R3 vs R1 | R3 vs R0 |
+|---|---:|---:|---:|---:|---:|
+| `zh_prose_low_t0` | `67.90` | `69.20` | **`76.64`**（peak `77.95`） | **`+10.8%`** | **`+12.9%`** |
+| `zh_prose_high_t0` | `60.14` | `62.73` | **`65.98`** | **`+5.2%`** | **`+9.7%`** |
+| `openclaw_zh_emoji_t1` | `58.59` | `65.29` | **`67.08`**（peak `72.26`） | **`+2.7%`** | **`+14.5%`** |
+| `zh_code_t1` | `67.92` | **`74.97`** | `74.39`（peak `74.89`） | `-0.8%` | **`+9.5%`** |
+| `en_code_t0` | `76.32` | `75.38` | **`80.02`**（peak `80.05`） | **`+6.2%`** | **`+4.8%`** |
+| `ja_fallback_t0` | **`66.25`** | `65.03` | `62.09` | `-4.5%` | `-6.3%` |
+| **`conc_4_zh`（4 路併發 agg）** | `96.44` | `107.95` | **`118.31 agg tok/s`** | **`+9.6%`** | **`+22.7%`** |
+| **`post_vision_decode`** | `64.93` | `72.07` | **`77.40 tok/s`** | **`+7.4%`** | **`+19.2%`** |
+| `Tech2Wild C1`（10 類英文） | `99.4` | **`101.4`** | **`100.7`**（`json 115.8`, `format 115.5`, `coding 105.2`） | `-0.7` | `+1.3` |
+| 總體接受率（`/metrics`） | `31.6%` | `29.3%` | **`32.8%`** | **`+3.5 pt`** | **`+1.2 pt`** |
+| Pixtral Vision OCR | PASS | PASS | **`4/4` 全過（`misses=[]`）** | — | — |
+
+### 雙機 RoCE DDP 復現指令
+
+```bash
+# Stage 1: Dual-node on-policy rollout (3,200 x 512)
+python3 tools/gen_onpolicy_zhtw_oc.py \
+  --tekken-json /path/to/tekken.json \
+  --endpoints "http://127.0.0.1:8888/v1|6,http://<NODE2_IP>:8890/v1|12" \
+  --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --out-dir eagle3_zhtw_oc_data --num-seqs 3200 --seq-len 512 --resume
+
+# Stage 2: Split & run --dump-teacher-3tap on both nodes, merge into CHE30002 teacher_3tap.bin
+
+# Stage 3: 2-node NCCL RoCE DDP (run --rank 0 on node 1, --rank 1 on node 2)
+NCCL_IB_HCA=<HCA> NCCL_SOCKET_IFNAME=<IFACE> NCCL_CROSS_NIC=1 NCCL_IB_MERGE_NICS=1 \
+NCCL_NET=IB NCCL_IB_DISABLE=0 NCCL_CUMEM_ENABLE=0 NCCL_IGNORE_CPU_AFFINITY=1 NCCL_NVLS_ENABLE=0 \
+GLOO_IFACE=<IFACE> GLOO_SOCKET_IFNAME=<IFACE> \
+python3 -u tools/train_eagle3_v7_ddp.py \
+  --master-addr <NODE1_IP> --master-port 29520 --rank 0 --world-size 2 \
+  --model-dir /path/to/NemoChonk-Nano-95B-A7B-Heretic \
+  --teacher-bin eagle3_zhtw_oc_data/teacher_3tap.bin \
+  --manifest-jsonl eagle3_zhtw_oc_data/tokens_v7.manifest.jsonl \
+  --init-patch /path/to/eagle3_v7_blackfrost_wild_full3600.safetensors \
+  --out-dir eagle3_zhtw_oc_runs --epochs 3 --batch-size 8 --grad-accum 1 --lr 6e-5 --fc3tap-lr-mult 1.5 --ss-prob 0.25
+```
+
+### English Summary (Custom `zh-TW` + OpenClaw Tool-Calling Drafter)
+
+Trained a drop-in `210 MB` (`25` tensors, `0.0000` trunk KL delta) 3-Tap EAGLE-3 + HASS drafter on 2× NVIDIA DGX Spark (`GB10 sm_121a`, RoCE v2 NCCL DDP, `~2h25m` end-to-end) starting from `eagle3_v7_blackfrost_wild_full3600.safetensors` over `3,200` on-policy sequences (`1.64M` tokens). Held-out `E[L]@K3` jumped **`+49.6%` on `ToolCall` (`1.340 → 2.005`)**, **`+30.5%` on `zh-TW` (`1.909 → 2.492`)**, and **`+24.0%` overall (`1.952 → 2.421`, `K5: 2.829`)**. Combined with CJK Band 0, live speed jumped up to **`+22.7%` on 4-stream `zh-TW` (`96.44 → 118.31 agg tok/s`)**, **`+14.5%` on OpenClaw + Emoji**, **`+12.9%` on `zh_prose_low_t0`**, **`+19.2%` post-vision decode**, and **`80.02 tok/s` on `en_code_t0`** while holding **`100.7 tok/s` `Tech2Wild C1`** and **`4/4` Pixtral Vision OCR** (`misses=[]`). Download: [`momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW).

@@ -10,3 +10,5 @@ __pycache__/
 .DS_Store
 results/
 *.log
+eagle3_zhtw_oc_data/
+eagle3_zhtw_oc_runs/
