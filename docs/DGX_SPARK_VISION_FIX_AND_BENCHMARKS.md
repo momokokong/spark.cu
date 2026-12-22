@@ -89,3 +89,43 @@ make -j engine
 
 Patch file: [`patches/spark_cu_vision_fix.patch`](../patches/spark_cu_vision_fix.patch)  
 Sanitized benchmark JSONs: [`benchmarks/results_dgx_spark_heretic/`](../benchmarks/results_dgx_spark_heretic/)
+
+---
+
+<a name="cjk-band0-shortlist"></a>
+## 繁體中文／English：4 段式 CJK／符號／Emoji Band 0 W2 LM Head 最佳化與 DFlash2 A/B 實測
+
+### 動機與改動（branch: `feat/cjk-band0-shortlist`, commit `e93da1b`）
+
+- 原版 `is_ascii_token()` 僅涵蓋 ASCII／Latin／一般標點（`141,143` 列，MTP 草稿掃描 `65,536` 列）；一旦 Prompt 出現任何中文字、符號箭頭（`→`、`✅`）或 Emoji（`🦞`），`allow_shortlist` 即退回 `false`，導致 **MTP 掃描暴增 `4×`（`65,536 → 262,144`）、Trunk 暴增 `1.86×`（`141,143 → 262,144`）**。
+- 在 Tekken v15 詞表中，`11,013 / 13,284`（`83%`）的 CJK token ID `>= 65,536`，若僅將 CJK 加進 Band 0 尾端仍會被 MTP 65K 截斷。
+- **修法**：將全 `262,144` 詞表重排為 4 段（`patches/spark_cu_cjk_band0.patch`）：
+  1. `tier0_latin_hot`：前 `65,536` 個 Special／ASCII／Latin／一般標點
+  2. `tier1_cjk_extra`：**全部 `15,403` 個** CJK、全形標點、注音、符號／箭頭、Emoji、單 byte 與相關 UTF-8 片段
+  3. `tier2_latin_tail`：其餘較冷門之 ASCII／Latin token
+  4. `band1_rest`：日文假名、韓文諺文、西里爾、阿拉伯、印度等語言（維持 `allow_shortlist=false` 自動全掃 `262,144` 列）
+  - 結果：**`Band 0 = 156,546`（`-40.3%`）**、**`MTP hot = 80,939`（`-69.1%`）**，維持 **100% 繁中＋Emoji＋英文覆蓋** 且對其他語系自動無損 fallback。
+
+### A/B 實測對比（單台 DGX Spark，`v7-lossless` + `Heretic` + `3-Tap blackfrost`）
+
+| 測試項目 | Run 0 基準（原版 Band 0） | Run 1（CJK Band 0） | R1 vs R0 | Run 2（`TensorFold DFlash2 b=8, int4`） | R2 vs R1 |
+|---|---:|---:|---:|---:|---:|
+| `zh_prose_low_t0` | `67.90`（peak `67.93`） | **`69.20`**（peak `69.91`） | **+1.9%** | `46.82`（peak `51.30`） | -32.3% |
+| `zh_prose_high_t0` | `60.14`（peak `60.77`） | **`62.73`**（peak `64.20`） | **+4.3%** | `42.55`（peak `43.00`） | -32.2% |
+| `openclaw_zh_emoji_t1` | `58.59`（peak `63.61`） | **`65.29`**（peak `70.98`） | **+11.4%** | `44.12`（peak `44.94`） | -32.4% |
+| `zh_code_t1` | `67.92`（peak `71.30`） | **`74.97`**（peak `75.02`） | **+10.4%** | `46.29`（peak `46.89`） | -38.3% |
+| `en_code_t0`（逐字元 677/677 一致） | `76.32` | `75.38` | -1.2% | `49.79` | -33.9% |
+| `ja_fallback_t0`（全掃 `262K`） | `66.25` | `65.03` | -1.8% | `43.04` | -33.8% |
+| `conc_4_zh`（4 路併發 agg） | `96.44 tok/s` | **`107.95 tok/s`** | **+11.9%** | `108.62 tok/s`* | +0.6% |
+| `Tech2Wild C1`（10 類英文中位） | `99.4 tok/s` | **`101.4 tok/s`** | +2.0 | — | — |
+| 總體草稿接受率（`/metrics`） | `31.6%` | `29.3%` | -2.3 pt | `11.4%` | -17.9 pt |
+| `MemAvailable` | `32.87–33.23 GiB` | `33.21–33.77 GiB` | — | `31.38–31.63 GiB` | -1.8 GiB |
+
+*\*Run 2 於 `B=4` 併發時繞過 DFlash2 改走 `3-Tap EAGLE-3`。單路下 `TensorFold DFlash2`（為原版英文底模訓練）於 `Heretic` + 繁中接受率僅 `11.4%` 且 `M=8` MoE 聯集頻寬開銷過大，因此不建議作為主力。*
+
+- **Pixtral Vision OCR（Run 1）**：`ab_run1_vision.json` 4/4 全過（`vision_single` `ptok=419`, `vision_adjacent_2` `ptok=797`, `vision_two_different` `ptok=501`, `oc_vision_ocr` PASS）。
+- **預編譯執行檔 SHA-256（含 Vision 修正 + CJK Band 0）**：`6999b62b2e66442afab29255ef78964098acfa12dbb77f6d18157041827a3a4f`
+
+### English Summary
+
+Added a 4-segment CJK / Symbol / Emoji-aware Band 0 permutation for the full-262K tiered W2 LM head (`patches/spark_cu_cjk_band0.patch`), ordering `[top-65K Latin/ASCII] + [all CJK/symbols/emoji/UTF-8 pieces] + [remaining Latin] + [other Unicode fallback]`. On `gx10-65a9` (`v7-lossless + 3-Tap EAGLE-3 blackfrost`), `Band 0 = 156,546` (`-40.3%`) and `MTP hot = 80,939` (`-69.1%`), lifting Traditional Chinese OpenClaw + Emoji by **`+11.4%`** (`58.59 → 65.29 tok/s`), `zh_code_t1` by **`+10.4%`** (`67.92 → 74.97 tok/s`), and 4-stream concurrent `conc_4_zh` by **`+11.9%`** (`96.44 → 107.95 agg tok/s`) with **`Tech2Wild C1 = 101.4 tok/s`** and `4/4` Pixtral Vision OCR pass. `en_code_t0` remained byte-identical (`677/677`). A/B testing `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`--quant-dflash int4 --dflash-block 8`) on `Heretic` + Traditional Chinese yielded only `11.4%` acceptance and `-32%` to `-38%` C1 speed vs `3-Tap EAGLE-3`.
