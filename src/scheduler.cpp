@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -160,6 +161,7 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
         {
             std::lock_guard<std::mutex> lk(st->mu);
             st->error = "scheduler not running";
+            st->stats.error = st->error;
             st->stats.finish_reason = "stop";
             st->finished.store(true, std::memory_order_release);
         }
@@ -659,6 +661,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                 {
                                     std::lock_guard<std::mutex> lk(st->mu);
                                     st->error = pr.error;
+                                    st->stats.error = pr.error;
                                     st->stats.prompt_tokens = p_len;
                                     st->stats.prefill_ms = pms;
                                     st->stats.finish_reason = "stop";
@@ -781,11 +784,15 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
 
                 if (!pr.ok) {
+                    std::fprintf(stderr, "[Scheduler] prefill_slot failed (req=%s, slot=%d): %s\n",
+                                 next_st->req.request_id.c_str(), sid, pr.error.c_str());
+                    std::fflush(stderr);
                     backend_.free_slot(sid);
                     slot_in_use_[static_cast<size_t>(sid)] = false;
                     {
                         std::lock_guard<std::mutex> lk(next_st->mu);
                         next_st->error = pr.error;
+                        next_st->stats.error = pr.error;
                         next_st->stats.prompt_tokens = p_len;
                         next_st->stats.prefill_ms = prefill_ms;
                         next_st->stats.finish_reason = "stop";
@@ -796,9 +803,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     continue;
                 }
 
+                const int32_t eff_p_len = (pr.effective_prompt_tokens > 0)
+                                              ? pr.effective_prompt_tokens
+                                              : p_len;
                 promote_prefilled_to_active(
-                    sid, std::move(next_st), p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
-                prefill_tokens_spent += std::max<int32_t>(1, p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
+                    sid, std::move(next_st), eff_p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
+                prefill_tokens_spent += std::max<int32_t>(1, eff_p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
 
                 // If we already had active decode slots AND spent our prefill budget, interleave decode now!
                 if (had_active_before && prefill_tokens_spent >= tick_budget) {

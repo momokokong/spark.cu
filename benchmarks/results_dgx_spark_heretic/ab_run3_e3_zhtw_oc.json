@@ -1,0 +1,277 @@
+{
+  "label": "run3_e3_zhtw_oc",
+  "mem_avail_gib_start": 34.26,
+  "cases": {
+    "zh_prose_low_t0": {
+      "median_gen_tok_s": 76.64,
+      "max_gen_tok_s": 77.95,
+      "median_e2e_tok_s": 74.16,
+      "median_ttft_ms": 185.7,
+      "median_ctok": 512,
+      "ptok": 110,
+      "sample_content": "以下以 **GB10（DGX Spark／Project Digits 那一代 Grace–Blackwell 超級晶片）** 的典型配置為前提：Blackwell GPU、Arm Grace CPU、透過 **NVLink-C2C** 共用統一記憶體，約 **128 GB**、記憶體頻寬約 **273 GB/s** 量級。若你指的是其他 GB10 衍生板，數字會依記憶體配置而變，但瓶頸邏輯不變。\n\n## 一、先建立正確的瓶頸模型：Decode 不是「只算一次矩陣乘法」\n\n單路 Decode 指一次只產生",
+      "sample_reasoning": "使用者問的是 NVIDIA GB10 統一記憶體架構下，MoE 模型單路 Decode 為何是記憶體頻寬瓶頸而非算力瓶頸，並比較 MXFP4-S2 與 NVFP4 的頻寬差異與適用情境。需要台灣繁體中文，條理清晰、精準技術說明。\n\n我需要先釐清技術事實，避免編造。GB10 是 NVIDIA DGX Spark / Project Digits 使用的 Grace Blackwell 超級晶片，包含 Blackwell GPU 與 Arm Grace CPU，統一記憶體（Unified Memory）透過 NVLink-C2C 連接，記憶體容量約 128GB（GB10 Superchip 128GB unified memory，LPDDR5x，頻寬約 273 GB/s？需要確認）。DGX Spark 規格：GB10 Grace Blackwell Superchip，Blackwell G",
+      "runs": [
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.2365,
+          "total_s": 6.9043,
+          "gen_tok_s": 76.64,
+          "e2e_tok_s": 74.16,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.1844,
+          "total_s": 7.0956,
+          "gen_tok_s": 73.94,
+          "e2e_tok_s": 72.16,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.1857,
+          "total_s": 6.7414,
+          "gen_tok_s": 77.95,
+          "e2e_tok_s": 75.95,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "zh_prose_high_t0": {
+      "median_gen_tok_s": 65.97,
+      "max_gen_tok_s": 65.99,
+      "median_e2e_tok_s": 65.08,
+      "median_ttft_ms": 175.5,
+      "median_ctok": 768,
+      "ptok": 105,
+      "sample_content": " backpressure, per-tenant isolation, timeouts/cancellation, load shedding, GPU memory watermarks, monitoring. But #1 already admission. Could instead #5 OCR expansion: vision preprocessing and OCR model integration causing latency and memory. Then #4 could be cache coherence/concurrency? I'll map five:\n1. 高併發下的排程頭部阻塞與 GPU 利用率：continuous batching, chunked prefill, decode priority, adaptive batch, backpressure.\n2. 長上下文 KV 快取容量、碎片與重複計算：paged KV, prefix cache, refcount, CoW, hierarchical storage, sharing keys.\n3. 長上下文 prefill/attention 的尾延遲：chunked prefill, FlashAttention, KV cache reuse, selective sparse attention optional, separate prefill/decode pools if multi-GPU, avoid over-aggressive truncation. But #1 includes chunked",
+      "sample_reasoning": "I need respond in Traditional Chinese (Taiwan) per instructions. User asks design low-latency local AI assistant scheduling system: high concurrency requests, long-context KV cache sharing, multimodal image OCR expansion. List five key bottlenecks and concrete engineering solutions. Should have rigorous system architecture analysis. Should think deeply, provide five bottlenecks with solutions, per",
+      "runs": [
+        {
+          "ptok": 105,
+          "ctok": 768,
+          "ttft_s": 0.1756,
+          "total_s": 11.798,
+          "gen_tok_s": 65.99,
+          "e2e_tok_s": 65.1,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 105,
+          "ctok": 768,
+          "ttft_s": 0.1754,
+          "total_s": 11.8037,
+          "gen_tok_s": 65.96,
+          "e2e_tok_s": 65.06,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "openclaw_zh_emoji_t1": {
+      "median_gen_tok_s": 67.08,
+      "max_gen_tok_s": 72.26,
+      "median_e2e_tok_s": 65.2,
+      "median_ttft_ms": 235.3,
+      "median_ctok": 512,
+      "ptok": 252,
+      "sample_content": "## DGX Spark 服務升級前檢查清單\n\n### 1. 記憶體餘裕\n- [ ] 記錄升級前 CPU、記憶體、磁碟及 GPU／NPU 使用率。\n- [ ] 確認沒有持續記憶體膨脹、大量交換或 OOM 事件。\n- [ ] 以 128GB 統一記憶體為例，建議保留至少 **20–25% 可用容量**，並將高負載任務暫停或移轉。\n- [ ] 確認磁碟根區域與日誌區域有足夠空間，升級包及",
+      "sample_reasoning": "I need respond in Traditional Chinese likely Taiwanese. User asks no tool call, write pre-upgrade checklist for DGX Spark service upgrade with four sections: memory headroom, scheduling protection, rollback plan, smoke tests. Should be concise practical, use → to indicate workflow if flows. Should heed instructions persona weird characters but respond standard Traditional Chinese. Should have no t",
+      "runs": [
+        {
+          "ptok": 252,
+          "ctok": 512,
+          "ttft_s": 0.2724,
+          "total_s": 7.3441,
+          "gen_tok_s": 72.26,
+          "e2e_tok_s": 69.72,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 252,
+          "ctok": 512,
+          "ttft_s": 0.2338,
+          "total_s": 7.8534,
+          "gen_tok_s": 67.06,
+          "e2e_tok_s": 65.19,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 252,
+          "ctok": 512,
+          "ttft_s": 0.2353,
+          "total_s": 7.8532,
+          "gen_tok_s": 67.08,
+          "e2e_tok_s": 65.2,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "zh_code_t1": {
+      "median_gen_tok_s": 74.39,
+      "max_gen_tok_s": 74.89,
+      "median_e2e_tok_s": 72.78,
+      "median_ttft_ms": 165.4,
+      "median_ctok": 512,
+      "ptok": 75,
+      "sample_content": "以下範例使用 `OrderedDict` 維護 LRU 順序，以 `threading.RLock` 保護所有狀態，並使用 `time.monotonic()` 計算 TTL，避免系統時間變更影響結果。\n\n```python\nfrom collections import OrderedDict\nfrom threading import RLock\nfrom time import monotonic\nfrom typing import Generic, TypeVar\n\nK = TypeVar(\"K\")\nV = TypeVar(\"V\")\n\n\nclass TTLLRUCache(Generic[K, V]):\n    \"\"\"執行緒安全的 TTL、最大容量 LRU 快取。\"\"\"\n\n    def __init__(self, maxsize: int, ttl: float):\n        if max",
+      "sample_reasoning": "I need respond in Traditional Chinese (Taiwan) brief explanation and directly executable Python code implementing thread-safe Python cache class supporting TTL and maximum capacity LRU, with short test example. Should think robust implementation. Should satisfy instructions language. Perhaps OrderedDict, threading.RLock/Lock, time.monotonic. Class TTLLRUCache(Generic[K,V]) with maxsize, ttl, defau",
+      "runs": [
+        {
+          "ptok": 75,
+          "ctok": 512,
+          "ttft_s": 0.165,
+          "total_s": 7.0808,
+          "gen_tok_s": 73.89,
+          "e2e_tok_s": 72.31,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 75,
+          "ctok": 512,
+          "ttft_s": 0.1658,
+          "total_s": 6.989,
+          "gen_tok_s": 74.89,
+          "e2e_tok_s": 73.26,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "en_code_t0": {
+      "median_gen_tok_s": 80.02,
+      "max_gen_tok_s": 80.05,
+      "median_e2e_tok_s": 78.14,
+      "median_ttft_ms": 168.6,
+      "median_ctok": 512,
+      "ptok": 66,
+      "sample_content": "```cpp\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <thread>\n#include <vector>\n\ntemplate <typename T, std::size_t Capacity>\nclass SpscRingBuffer {\n    static_assert(Capacity > 0, \"Capacity must be positive\");\n\npublic:\n    // Returns false when the buffer is full.\n    bool push(const T& value) {\n        const std::size_t tail = tail_.load(std::memory_order_relaxed);\n\n        // Acquire: observe the consumer's release store, so slots reused after\n        // this one are known to have been read by",
+      "sample_reasoning": "I need to craft a response implementing lock-free SPSC ring buffer C++17 proper acquire/release memory ordering, explain relaxed loads suffice owning index, minimal unit test. Should think deeply correctness. I'll provide code robust. Should decide design. SPSC ring buffer with head/tail indices, capacity N, one slot empty or use monotonic counters. Use std::atomic<size_t> head_{0}, tail_{0}; prod",
+      "runs": [
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.17,
+          "total_s": 6.5756,
+          "gen_tok_s": 79.77,
+          "e2e_tok_s": 77.86,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.1686,
+          "total_s": 6.5522,
+          "gen_tok_s": 80.05,
+          "e2e_tok_s": 78.14,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.1659,
+          "total_s": 6.5515,
+          "gen_tok_s": 80.02,
+          "e2e_tok_s": 78.15,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "ja_fallback_t0": {
+      "median_gen_tok_s": 62.09,
+      "max_gen_tok_s": 62.34,
+      "median_e2e_tok_s": 60.04,
+      "median_ttft_ms": 156.6,
+      "median_ctok": 256,
+      "ptok": 63,
+      "sample_content": "LLMの推論では、通常、**1トークン生成するたびにモデル全体を1回実行**します。このとき、重みは一般にHBM（DRAM）から読み込まれますが、生成するトークン数が少ないため計算量に対してデータ転送量が大きく、**メモリ帯域幅がボトルネック",
+      "sample_reasoning": "I'll respond in Japanese, concise accurate. Should explain why memory bandwidth bottleneck inference speed and speculative decoding improves. Should think details: autoregressive LLM inference decode one token at a time, weights read from HBM each step, activations/KV cache smaller, arithmetic intensity low, memory-bound. Batching helps but per token sequential dependency. Speculative decoding: sm",
+      "runs": [
+        {
+          "ptok": 63,
+          "ctok": 256,
+          "ttft_s": 0.1565,
+          "total_s": 4.2471,
+          "gen_tok_s": 62.34,
+          "e2e_tok_s": 60.28,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 63,
+          "ctok": 256,
+          "ttft_s": 0.1567,
+          "total_s": 4.2806,
+          "gen_tok_s": 61.83,
+          "e2e_tok_s": 59.8,
+          "tool_calls": 0
+        }
+      ]
+    }
+  },
+  "conc_4_zh": {
+    "wall_s": 12.983,
+    "total_ctok": 1536,
+    "agg_tok_s": 118.31,
+    "per_req": [
+      {
+        "ptok": 73,
+        "ctok": 384,
+        "ttft_s": 0.5744,
+        "total_s": 12.279,
+        "gen_tok_s": 32.72,
+        "e2e_tok_s": 31.27,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 64,
+        "ctok": 384,
+        "ttft_s": 0.5743,
+        "total_s": 12.6131,
+        "gen_tok_s": 31.81,
+        "e2e_tok_s": 30.44,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 67,
+        "ctok": 384,
+        "ttft_s": 0.5741,
+        "total_s": 12.095,
+        "gen_tok_s": 33.24,
+        "e2e_tok_s": 31.75,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 65,
+        "ctok": 384,
+        "ttft_s": 0.5731,
+        "total_s": 12.9793,
+        "gen_tok_s": 30.87,
+        "e2e_tok_s": 29.59,
+        "tool_calls": 0
+      }
+    ]
+  },
+  "mem_avail_gib_end": 33.51,
+  "metrics_delta": {
+    "spark_cu_prompt_tokens_total": 2039.0,
+    "vllm:prompt_tokens_total": 2039.0,
+    "spark_cu_completion_tokens_total": 9216.0,
+    "vllm:generation_tokens_total": 9216.0,
+    "spark_cu_decode_tokens_per_second": -21.9185,
+    "spark_cu_avg_decode_tokens_per_second": -1.6572,
+    "spark_cu_prefill_tokens_per_second": 294.158,
+    "spark_cu_avg_prefill_tokens_per_second": 540.477,
+    "spark_cu_mtp_acceptance_rate": 0.0107,
+    "vllm:spec_decode_draft_acceptance_rate": 0.0107,
+    "spark_cu_mtp_accepted_total": 4445.0,
+    "spark_cu_mtp_proposed_total": 13557.0
+  },
+  "metrics_raw_after": {
+    "spark_cu_mtp_acceptance_rate": 0.32781,
+    "vllm:spec_decode_draft_acceptance_rate": 0.32781,
+    "spark_cu_mtp_accepted_total": 4471.0,
+    "spark_cu_mtp_proposed_total": 13639.0
+  }
+}

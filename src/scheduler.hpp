@@ -38,6 +38,7 @@ struct SlotDescriptor {
 struct PrefillResult {
     int32_t first_token = -1;              // first sampled token from prefill logits
     int32_t cached_prefix_tokens = 0;      // prefix-cache tokens reused
+    int32_t effective_prompt_tokens = 0;   // expanded prompt length after multimodal [IMG] grid expansion (0 => use prompt_ids.size())
     double prefill_ms = 0.0;               // backend-measured prefill time (scheduler falls back to wall time if <= 0)
     bool ok = true;
     std::string error;

@@ -1147,6 +1147,7 @@ void NemoChonkEngine::free_all() {
     if (d_draft_row_to_vocab_) { cudaFree(d_draft_row_to_vocab_); d_draft_row_to_vocab_ = nullptr; }
     draft_vocab_size_ = 0;
     draft_shortlist_band0_size_ = 0;
+    draft_shortlist_mtp_size_ = 0;
 
     for (auto& g : gdp_w_) {
         if (g.attention_norm) cudaFree(g.attention_norm);
@@ -2377,6 +2378,10 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                                        opts_.draft_shortlist_band0_size <= draft_vocab_size_)
                                           ? opts_.draft_shortlist_band0_size
                                           : draft_vocab_size_;
+        draft_shortlist_mtp_size_ = (use_sl && opts_.draft_shortlist_mtp_size > 0 &&
+                                     opts_.draft_shortlist_mtp_size <= draft_shortlist_band0_size_)
+                                        ? opts_.draft_shortlist_mtp_size
+                                        : 0;
 
         __nv_bfloat16* tmp_out = nullptr;
         size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
@@ -2406,8 +2411,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             for (auto& th : workers) th.join();
             CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
             if (opts_.verbose) {
-                std::printf("  [DraftHead] Built tiered multilingual shortlist: %d / %d vocab rows (Band 0 Latin+ASCII=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
-                            draft_vocab_size_, cfg_.vocab_size, draft_shortlist_band0_size_);
+                std::printf("  [DraftHead] Built tiered multilingual shortlist: %d / %d vocab rows (Band 0 Latin+ASCII+CJK+Emoji=%d, MTP hot=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
+                            draft_vocab_size_, cfg_.vocab_size, draft_shortlist_band0_size_, mtp_w2_scan_rows(true));
             }
         } else {
             CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, otv.data, otv.nbytes, cudaMemcpyHostToDevice));
@@ -3308,7 +3313,7 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_batch_target_toks_, kMaxBatchSlots);
     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
-    alloc_t(d_img_positions_, 8192);
+    alloc_t(d_img_positions_, kMaxVisionImgTokens);
     alloc_t(d_batch_sync_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
     alloc_t(d_moe_pf_offsets_, 513);
     alloc_t(d_moe_pf_toks_, B * 10);
@@ -7030,7 +7035,9 @@ void NemoChonkEngine::prefill_slot(
 
     const bool has_vision = (img_embeds_opt != nullptr && img_positions_opt != nullptr && n_img_tokens > 0);
     if (has_vision) {
-        if (n_img_tokens > 8192) throw std::runtime_error("Too many vision [IMG] tokens (>8192)");
+        if (n_img_tokens > kMaxVisionImgTokens) {
+            throw std::runtime_error("Too many vision [IMG] tokens (>" + std::to_string(kMaxVisionImgTokens) + ")");
+        }
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_img_positions_, img_positions_opt,
             static_cast<size_t>(n_img_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));

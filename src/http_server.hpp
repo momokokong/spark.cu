@@ -55,6 +55,7 @@ struct GenerationStats {
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
+    std::string error;
 };
 
 // Callback invoked by engine for each generated token ID.

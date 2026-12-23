@@ -248,14 +248,18 @@ static const char* moe_quant_mode_str(chonk::MoeQuantMode m) {
     }
 }
 
-// Returns true if token is Special, ASCII, Latin-1/Latin-Extended-A/B (French/Portuguese/Spanish/German/
-// Italian/Polish/Nordic: é è ç ã ñ ü ß œ æ ...), or common UTF-8 punctuation (— – ’ “ ” … €).
-// Covers 141,143 / 262,144 Tekken v15 tokens in Band 0; all remaining Unicode (CJK/Cyrillic/Arabic/Emoji)
-// lives in Band 1 of the full-262K W2 head so NO language ever falls back to slow INT4 LM head!
-static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
-    if (id < tok.num_special_tokens()) return true;
+// Classifies Tekken v15 tokens into:
+//   1 = Special, ASCII, Latin-1/Latin-Extended-A/B, common UTF-8 punctuation (< 0x2100 or EUR)
+//   2 = CJK + CJK Punct + Fullwidth + Bopomofo + Symbols/Arrows/Dingbats + Emoji + single raw byte >= 0x80
+//       + partial UTF-8 byte-pieces starting at >= 0xE2 or 0x80..0xBF
+//   0 = Band 1 (Japanese Kana, Korean Hangul, Cyrillic, Arabic, Indic, etc. -> automatic full-262K fallback!)
+static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return 1;
     std::string_view sv = tok.token_bytes(id, false);
     const size_t n = sv.size();
+    if (n == 0) return 1;
+    if (n == 1) return (static_cast<unsigned char>(sv[0]) < 0x80u) ? 1 : 2;
+    int cls = 1;
     for (size_t i = 0; i < n; ) {
         const unsigned char b0 = static_cast<unsigned char>(sv[i]);
         if (b0 < 0x80u) {
@@ -264,38 +268,104 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
         }
         if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 2 : 0;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
             if (cp >= 0x0080u && cp <= 0x024Fu) { i += 2; continue; }
-            return false;
+            return 0;
         }
         if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
             const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 2 : 0;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
                                  (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
                                  static_cast<uint32_t>(b2 & 0x3Fu));
+            if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                return (b0 >= 0xE2u) ? 2 : 0;
+            }
             if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
-            return false;
+            if ((cp >= 0x2100u && cp <= 0x27BFu) || (cp >= 0x2900u && cp <= 0x2BFFu) ||
+                (cp >= 0x2E80u && cp <= 0x2FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
+                (cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                (cp >= 0xFE00u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
+                cls = 2;
+                i += 3;
+                continue;
+            }
+            return 0;
         }
-        return false;
+        if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 2 : 0;
+            }
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b3 & 0x3Fu));
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
+                return (b0 >= 0xE2u) ? 2 : 0;
+            }
+            if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
+                cls = 2;
+                i += 4;
+                continue;
+            }
+            return 0;
+        }
+        // Partial multi-byte UTF-8 BPE piece at position i
+        return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 2 : 0;
     }
-    return true;
+    return cls;
 }
 
-static std::vector<int32_t> build_tiered_vocab_shortlist(const chonk::TekkenTokenizer& tok, int& out_band0_size) {
+static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    return classify_band0_token(tok, id) != 0;
+}
+
+// 4-segment permutation covering all V tokens:
+//   [0 .. tier0)            : first 65,536 Special + ASCII + Latin + GenPunct
+//   [tier0 .. mtp_hot)      : ALL CJK + Symbols/Arrows/Dingbats + Emoji + UTF-8 byte-pieces
+//   [mtp_hot .. band0)      : remaining rarer ASCII/Latin tokens
+//   [band0 .. V)            : Band 1 (Kana/Hangul/Cyrillic/Arabic/etc., scanned when allow_shortlist=false)
+static std::vector<int32_t> build_tiered_vocab_shortlist(
+    const chonk::TekkenTokenizer& tok, int& out_band0_size, int& out_mtp_hot_size) {
+    constexpr size_t kLatinHotLimit = 65536;
     const int V = tok.vocab_size();
+    std::vector<int32_t> tier0_latin_hot;
+    std::vector<int32_t> tier1_cjk_extra;
+    std::vector<int32_t> tier2_latin_tail;
+    std::vector<int32_t> band1_rest;
+    tier0_latin_hot.reserve(kLatinHotLimit);
+    tier1_cjk_extra.reserve(20000);
+    tier2_latin_tail.reserve(80000);
+    band1_rest.reserve(static_cast<size_t>(V / 2));
+    for (int32_t id = 0; id < V; ++id) {
+        const int cls = classify_band0_token(tok, id);
+        if (cls == 1) {
+            if (tier0_latin_hot.size() < kLatinHotLimit) tier0_latin_hot.push_back(id);
+            else tier2_latin_tail.push_back(id);
+        } else if (cls == 2) {
+            tier1_cjk_extra.push_back(id);
+        } else {
+            band1_rest.push_back(id);
+        }
+    }
     std::vector<int32_t> ids;
     ids.reserve(static_cast<size_t>(V));
-    std::vector<int32_t> rest;
-    rest.reserve(static_cast<size_t>(V / 2));
-    for (int32_t id = 0; id < V; ++id) {
-        if (is_ascii_token(tok, id)) ids.push_back(id);
-        else rest.push_back(id);
-    }
+    ids.insert(ids.end(), tier0_latin_hot.begin(), tier0_latin_hot.end());
+    ids.insert(ids.end(), tier1_cjk_extra.begin(), tier1_cjk_extra.end());
+    out_mtp_hot_size = static_cast<int>(ids.size());
+    ids.insert(ids.end(), tier2_latin_tail.begin(), tier2_latin_tail.end());
     out_band0_size = static_cast<int>(ids.size());
-    ids.insert(ids.end(), rest.begin(), rest.end());
+    ids.insert(ids.end(), band1_rest.begin(), band1_rest.end());
     return ids;
 }
 
@@ -1202,6 +1272,7 @@ public:
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
             res.cached_prefix_tokens = cached_prefix;
+            res.effective_prompt_tokens = T_full;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {
@@ -2478,7 +2549,11 @@ int main(int argc, char** argv) {
             std::printf("[Tekken] Loaded %s/tekken.json (vocab=%d, version=%s)\n",
                         model_dir.c_str(), tokenizer.vocab_size(), tokenizer.version().c_str());
             if (use_draft_shortlist && opts.draft_head != chonk::DraftHeadMode::None) {
-                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(tokenizer, opts.draft_shortlist_band0_size);
+                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(
+                    tokenizer, opts.draft_shortlist_band0_size, opts.draft_shortlist_mtp_size);
+                if (static_cast<int>(opts.draft_shortlist_ids.size()) != tokenizer.vocab_size()) {
+                    throw std::runtime_error("build_tiered_vocab_shortlist size mismatch");
+                }
             }
         } else if (serve_mode || !prompt_text.empty()) {
             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);

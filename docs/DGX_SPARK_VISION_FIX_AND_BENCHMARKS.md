@@ -1,0 +1,231 @@
+# DGX Spark (`GB10 sm_121a`) Pixtral Vision OCR Fix & NemoChonk-Nano-95B Heretic Benchmarks
+
+[繁體中文](#繁體中文說明) | [English](#english) | [Hugging Face Prebuilt Binary & Card](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v7-DGX-Spark) | [Upstream `andginja/spark.cu`](https://github.com/andginja/spark.cu)
+
+---
+
+<a name="繁體中文說明"></a>
+## 繁體中文說明
+
+本文件記錄在**單台 NVIDIA DGX Spark（`GB10 Blackwell sm_121a`，ARM64 `aarch64`，CUDA `13.1.115`，128 GB 統一記憶體）** 上，實測與修復 [`andginja/spark.cu`](https://github.com/andginja/spark.cu) `v7`（commit `b4737c7ad3`）執行 `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` + `3-Tap EAGLE-3 (blackfrost)` 時的**寬版截圖 OCR 殘缺與多圖漏看 Bug**，並附上同硬體四組推論架構實測對比。
+
+### 一、三大根因與修補方案（branch: `fix/pixtral-vision-ocr-multimodal`）
+
+1. **Bug #1（致命根因 — 多模態 `kv_pos`／`prompt_tokens` 遭截斷與覆寫）**
+   - `http_server.cpp` 預編碼階段每張圖片僅佔 2 個 placeholder token（`[IMG] [IMG_END]`），使 `860×335` 截圖的 `req.prompt_ids.size()` 僅約 `35`。
+   - `NemoChonkBatchBackend::prefill_slot()`（`src/main.cpp`）將圖片展開為完整網格 `T_full`（單圖 `419`、雙同圖 `797`、異圖組合 `501`）並預填 KV，但未將 `T_full` 回傳給 `ContinuousBatchScheduler`。
+   - 排程器（`src/scheduler.cpp`）因此把 `slot.desc.kv_pos` 錯設為 `35`，直接截斷第 1 列之後的視覺 token 與第 2 張圖，解碼時甚至覆寫 KV `35+` 位置。
+   - **修法**：於 `PrefillResult` 新增 `effective_prompt_tokens`（`src/scheduler.hpp`），由 `src/main.cpp` 填入 `T_full`，並由 `src/scheduler.cpp` 優先採用。
+
+2. **Bug #2（前處理誤差 — `INTER_AREA` 取代官方 `cv2.INTER_CUBIC`）**
+   - `src/image_decode.hpp` 原先採用 `INTER_AREA`，而官方 `mistral_common.tokens.tokenizers.image.transform_image` 與 Basalt 皆使用 `cv2.INTER_CUBIC`（`a = -0.75`，clamped border，FP32 pixels）；在非 28 倍數的 `860×335` 截圖上單獨即造成 `cos = 0.9565` 漂移。
+   - **修法**：替換為精確 `cv2.INTER_CUBIC` 可分離縮放（與 `mistral_common` 參考誤差 `max_abs = 1.67e-6`）。
+
+3. **Bug #3（數值精度 — ViT 30 層 `BF16` 殘差串流與 `BF16` `patch_conv` 累積誤差）**
+   - `src/vision.cu` 原先將 `patch_conv` 與 30 層 ViT 殘差串流維持在 `BF16`，累積造成額外 `cos = 0.984–0.991` 漂移。
+   - **修法**：比照 Basalt `vision.cpp`，將 `patch_conv`（僅額外佔 `4.82 MB` FP32）與殘差串流 `d_x` 全部升為 `FP32`（`im2patches_f32_kernel` + `f32_gemm_nt` + `bf16_gemm_nt_f32out` + `rms_norm_f32_to_{f32,bf16}_kernel`）。
+
+### 二、修復前後實測對比（寬版 `860×335` RGBA 截圖與雙圖）
+
+| 驗證指標 | 修復前（`v7` 原版） | 修復後（`Zero-File`） | 修復後（`3-Tap EAGLE-3 blackfrost`） |
+|---|---:|---:|---:|
+| `--verify-vision` vs PyTorch FP32 Golden | `cos=0.95175`（`973.22 ms`） | **`cos=0.99523`**（`678.96 ms`） | 同左（共用 `vision.cu`） |
+| `vision_single` `prompt_tokens` | ~`34–47`（截斷） | **`419`** | **`419`** |
+| 寬版截圖 OCR（`t=0.0`） | ❌ 殘缺錯字 | **✅ 10/10 關鍵詞零遺漏**（`6.39s`） | **✅ 10/10 關鍵詞零遺漏**（`6.21s`） |
+| 雙同圖比對（`adjacent_2`） | `Zero-File` ❌ 誤稱僅 1 張圖 | **✅ `ptok=797` 正確相同**（`1.94s`） | **✅ `ptok=797` 正確相同**（`2.15s`） |
+| 雙異圖比對（紅圓 + 寬版截圖） | — | **✅ `ptok=501` 雙圖皆精確辨識**（`5.44s`） | **✅ `ptok=501` 雙圖皆精確辨識**（`4.66s`） |
+| OpenClaw 線格式 OCR（`t=1.0, min_p=0.005`） | ❌ 殘缺錯字 | **✅ `ptok=419` 完整通過**（`6.15s`） | **✅ `ptok=419` 完整通過**（`6.87s`） |
+| 官方 `test_parity.py` Vision QA（`224×224`） | `709–756 ms`（`ptok=34`） | **`547 ms`**（**`ptok=104`**） | **`551 ms`**（**`ptok=104`**） |
+| Vision 後解碼速度 | `62.98 / 66.44 tok/s` | `62.20 tok/s` | **`64.93 tok/s`** |
+
+### 三、單台 DGX Spark 四引擎同場基準對比（`NemoChonk-Nano-95B-A7B-Heretic`）
+
+| 指標 | **`spark.cu v7` + 3-Tap (`blackfrost`)** | **`spark.cu v7` Zero-File** | Basalt `main` (`6e8f36f1d3`, `spec=4`) | `sojufx_heretic_nvfp4` (`m=0.65/0.72`) |
+|---|---:|---:|---:|---:|
+| 冷啟動時間（含 Vision） | `50s`（載入 `39.4s`） | `48s`（載入 `38.4s`） | `10.4s`（就緒 `22s`） | `156–161s` |
+| KV 池／單次上限 | `2,097,152`（`max_seq=262144`） | `2,097,152`（`max_seq=262144`） | `8 × 262,144`（`fp8`） | `3.44M`（`m=0.65`） |
+| `MemAvailable` 安全餘裕 | `28.9–33.3 GiB` | `29.8–33.3 GiB` | `49.5–52.8 GiB` | `26.6–27.6 GiB`（`m=0.65`） |
+| 繁中散文 `low` / `high`（`t=0`） | `61.50` / **`71.22 tok/s`** | **`65.48`** / `59.78 tok/s` | `43.51` / `43.16 tok/s` | `56.71` / `58.40 tok/s`（截斷） |
+| 程式 `code_low`（`t=0`） | `68.39 tok/s`（峰值 `73.72`） | `69.49 tok/s` | `54.03 tok/s` | **`73.37 tok/s`** |
+| Prefill 8K / 32K（中文長文） | **`4,564` / `4,299 tok/s`** | **`4,609` / `4,337 tok/s`** | `2,831` / `2,958 tok/s` | `3,641` / `3,516 tok/s` |
+| Prefix Cache（~`5.7K`） | **`6.98x`**（`1.43s → 0.20s`） | **`6.99x`**（`1.41s → 0.20s`） | — | `5.63x`（`5120/5725`） |
+| 併發 `C2 / C4 / C8`（`t=0`） | `87.08 / 133.24 / 186.22` | `90.34 / 131.81 / 185.54` | `73.72 / 111.55 / —` | **`107.17 / 160.83 / 199.61`** |
+| OpenClaw 線格式（`t=1.0, min_p=0.005`） | **✅ 全過**（`oc_code_exec` 通過 / `unc 3/3`） | **✅ 全過**（`77.15 tok/s` 過 3 測 / `unc 3/3`） | ✅ 全過 | ❌ `[THINK]` 失控截斷 |
+| `Tech2Wild C1` 中位數 | **`99.4 tok/s`**（`json 114.1`） | `94.7 tok/s`（`json 112.9`） | — | — |
+
+---
+
+<a name="english"></a>
+## English
+
+This document summarizes three root-cause fixes for Pixtral Vision wide-screenshot OCR and multi-image handling in [`andginja/spark.cu`](https://github.com/andginja/spark.cu) `v7` (commit `b4737c7ad3`) tested on a **single NVIDIA DGX Spark (`GB10 sm_121a`, `aarch64`, CUDA `13.1.115`, 128 GB unified memory)** with `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` and `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`.
+
+### Root Causes & Fixes (`fix/pixtral-vision-ocr-multimodal`)
+
+1. **Multimodal `kv_pos` / `prompt_tokens` truncation in scheduler (`src/scheduler.hpp`, `src/main.cpp`, `src/scheduler.cpp`)**:
+   - `http_server.cpp` emits placeholder `[IMG] [IMG_END]` tokens (~35 tokens total for an `860×335` screenshot), while `NemoChonkBatchBackend::prefill_slot()` expands them to the real grid length `T_full` (`419` for 1 screenshot, `797` for 2 screenshots, `501` for 1 square + 1 wide screenshot).
+   - Previously `PrefillResult` did not propagate `T_full`, so the scheduler initialized `kv_pos = 35` — truncating attention after Row 1 of the image (dropping remaining rows and second images) and overwriting KV slots `35+` during decode.
+   - **Fix**: Added `effective_prompt_tokens` to `PrefillResult` and populated it with `T_full`.
+2. **`INTER_AREA` vs official `cv2.INTER_CUBIC` (`src/image_decode.hpp`)**:
+   - Replaced `build_inter_area_1d` with exact OpenCV `INTER_CUBIC` (`a = -0.75`, clamped border, FP32 pixels) matching `mistral_common.transform_image` (`max_abs = 1.67e-6`, eliminating the `cos = 0.9565` preprocessing drift on non-28-aligned images).
+3. **`BF16` vs `FP32` ViT `patch_conv` and residual stream (`src/vision.cu`)**:
+   - Widened `patch_conv` (`+4.82 MB` FP32) and the 30-layer ViT residual stream `d_x` to `FP32` (matching Basalt `vision.cpp`), lifting `--verify-vision` on a real `860×335` RGBA screenshot from **`cos = 0.95175` (`973 ms`) → `cos = 0.99523` (`679 ms`)**, and fixing live `test_parity.py` Vision QA to **`547–551 ms` (`prompt_tokens = 104` vs broken `34`)**.
+
+### Quick Build & Launch
+
+```bash
+git clone -b main https://github.com/momokokong/spark.cu.git
+cd spark.cu
+make -j engine
+
+# Recommended: Heretic + 3-Tap EAGLE-3 (Blackfrost) + 2M KV pool / 262K max_seq
+./build/spark-cu \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Heretic \
+  --serve --host 127.0.0.1 --port 8888 \
+  --preset v7-lossless --mtp 3 --batch-mtp 2 \
+  --max-batch 8 --max-seq 262144 --kv-tokens 2097152 \
+  --eagle3-mtp /path/to/eagle3_v7_blackfrost_wild_full3600.safetensors
+```
+
+Patch file: [`patches/spark_cu_vision_fix.patch`](../patches/spark_cu_vision_fix.patch)  
+Sanitized benchmark JSONs: [`benchmarks/results_dgx_spark_heretic/`](../benchmarks/results_dgx_spark_heretic/)
+
+---
+
+<a name="cjk-band0-shortlist"></a>
+## 繁體中文／English：4 段式 CJK／符號／Emoji Band 0 W2 LM Head 最佳化與 DFlash2 A/B 實測
+
+### 動機與改動（branch: `feat/cjk-band0-shortlist`, commit `e93da1b`）
+
+- 原版 `is_ascii_token()` 僅涵蓋 ASCII／Latin／一般標點（`141,143` 列，MTP 草稿掃描 `65,536` 列）；一旦 Prompt 出現任何中文字、符號箭頭（`→`、`✅`）或 Emoji（`🦞`），`allow_shortlist` 即退回 `false`，導致 **MTP 掃描暴增 `4×`（`65,536 → 262,144`）、Trunk 暴增 `1.86×`（`141,143 → 262,144`）**。
+- 在 Tekken v15 詞表中，`11,013 / 13,284`（`83%`）的 CJK token ID `>= 65,536`，若僅將 CJK 加進 Band 0 尾端仍會被 MTP 65K 截斷。
+- **修法**：將全 `262,144` 詞表重排為 4 段（`patches/spark_cu_cjk_band0.patch`）：
+  1. `tier0_latin_hot`：前 `65,536` 個 Special／ASCII／Latin／一般標點
+  2. `tier1_cjk_extra`：**全部 `15,403` 個** CJK、全形標點、注音、符號／箭頭、Emoji、單 byte 與相關 UTF-8 片段
+  3. `tier2_latin_tail`：其餘較冷門之 ASCII／Latin token
+  4. `band1_rest`：日文假名、韓文諺文、西里爾、阿拉伯、印度等語言（維持 `allow_shortlist=false` 自動全掃 `262,144` 列）
+  - 結果：**`Band 0 = 156,546`（`-40.3%`）**、**`MTP hot = 80,939`（`-69.1%`）**，維持 **100% 繁中＋Emoji＋英文覆蓋** 且對其他語系自動無損 fallback。
+
+### A/B 實測對比（單台 DGX Spark，`v7-lossless` + `Heretic` + `3-Tap blackfrost`）
+
+| 測試項目 | Run 0 基準（原版 Band 0） | Run 1（CJK Band 0） | R1 vs R0 | Run 2（`TensorFold DFlash2 b=8, int4`） | R2 vs R1 |
+|---|---:|---:|---:|---:|---:|
+| `zh_prose_low_t0` | `67.90`（peak `67.93`） | **`69.20`**（peak `69.91`） | **+1.9%** | `46.82`（peak `51.30`） | -32.3% |
+| `zh_prose_high_t0` | `60.14`（peak `60.77`） | **`62.73`**（peak `64.20`） | **+4.3%** | `42.55`（peak `43.00`） | -32.2% |
+| `openclaw_zh_emoji_t1` | `58.59`（peak `63.61`） | **`65.29`**（peak `70.98`） | **+11.4%** | `44.12`（peak `44.94`） | -32.4% |
+| `zh_code_t1` | `67.92`（peak `71.30`） | **`74.97`**（peak `75.02`） | **+10.4%** | `46.29`（peak `46.89`） | -38.3% |
+| `en_code_t0`（逐字元 677/677 一致） | `76.32` | `75.38` | -1.2% | `49.79` | -33.9% |
+| `ja_fallback_t0`（全掃 `262K`） | `66.25` | `65.03` | -1.8% | `43.04` | -33.8% |
+| `conc_4_zh`（4 路併發 agg） | `96.44 tok/s` | **`107.95 tok/s`** | **+11.9%** | `108.62 tok/s`* | +0.6% |
+| `Tech2Wild C1`（10 類英文中位） | `99.4 tok/s` | **`101.4 tok/s`** | +2.0 | — | — |
+| 總體草稿接受率（`/metrics`） | `31.6%` | `29.3%` | -2.3 pt | `11.4%` | -17.9 pt |
+| `MemAvailable` | `32.87–33.23 GiB` | `33.21–33.77 GiB` | — | `31.38–31.63 GiB` | -1.8 GiB |
+
+*\*Run 2 於 `B=4` 併發時繞過 DFlash2 改走 `3-Tap EAGLE-3`。單路下 `TensorFold DFlash2`（為原版英文底模訓練）於 `Heretic` + 繁中接受率僅 `11.4%` 且 `M=8` MoE 聯集頻寬開銷過大，因此不建議作為主力。*
+
+- **Pixtral Vision OCR（Run 1）**：`ab_run1_vision.json` 4/4 全過（`vision_single` `ptok=419`, `vision_adjacent_2` `ptok=797`, `vision_two_different` `ptok=501`, `oc_vision_ocr` PASS）。
+- **預編譯執行檔 SHA-256（含 Vision 修正 + CJK Band 0）**：`6999b62b2e66442afab29255ef78964098acfa12dbb77f6d18157041827a3a4f`
+
+### English Summary
+
+Added a 4-segment CJK / Symbol / Emoji-aware Band 0 permutation for the full-262K tiered W2 LM head (`patches/spark_cu_cjk_band0.patch`), ordering `[top-65K Latin/ASCII] + [all CJK/symbols/emoji/UTF-8 pieces] + [remaining Latin] + [other Unicode fallback]`. On `gx10-65a9` (`v7-lossless + 3-Tap EAGLE-3 blackfrost`), `Band 0 = 156,546` (`-40.3%`) and `MTP hot = 80,939` (`-69.1%`), lifting Traditional Chinese OpenClaw + Emoji by **`+11.4%`** (`58.59 → 65.29 tok/s`), `zh_code_t1` by **`+10.4%`** (`67.92 → 74.97 tok/s`), and 4-stream concurrent `conc_4_zh` by **`+11.9%`** (`96.44 → 107.95 agg tok/s`) with **`Tech2Wild C1 = 101.4 tok/s`** and `4/4` Pixtral Vision OCR pass. `en_code_t0` remained byte-identical (`677/677`). A/B testing `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`--quant-dflash int4 --dflash-block 8`) on `Heretic` + Traditional Chinese yielded only `11.4%` acceptance and `-32%` to `-38%` C1 speed vs `3-Tap EAGLE-3`.
+
+---
+
+<a name="zhtw-openclaw-eagle3-drafter"></a>
+## 繁體中文／English：雙 DGX Spark 自訓 `Heretic` + 繁中 + OpenClaw Tool Calling `3-Tap EAGLE-3` 草稿
+
+- **Hugging Face 權重下載**：[`momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW)（`eagle3_v7_heretic_zhtw_oc.safetensors`，`210 MB`，`25` tensors，SHA-256：`64a6402e5509cba68dcdfcb7c4144fe4e8fd337affbcad0011805130dfd591b6`，`0.0000` Trunk KL delta）
+- **訓練管線**：[`tools/gen_onpolicy_zhtw_oc.py`](../tools/gen_onpolicy_zhtw_oc.py)（雙機 `3,200` 筆 × `512` tok = `1.64M` tok，`35% zh-TW / 20% ToolCall / 20% Code+SQL+JSON / 15% EN / 10% Multilingual`，`[THINK]=69.66%`、`tc_seqs=657`）→ `--dump-teacher-3tap`（`CHE30002`, `30.4 GB`）→ [`tools/train_eagle3_v7_ddp.py`](../tools/train_eagle3_v7_ddp.py)（2× DGX Spark GB10 RoCE v2 NCCL DDP，warm-start 自 `eagle3_v7_blackfrost_wild_full3600.safetensors`，`bs=8 x accum=1 x world=2`，3 epochs `573` 步，`65.9m`，`peak=20.9 GB`／台）
+
+### Held-out 驗證 `E[L]`（`74,892` anchors）
+
+| 領域 | `blackfrost` `a0` → 新版 `a0` | `blackfrost` `E[L]@K3` → 新版 `E[L]@K3` | 提升幅度 |
+|---|---:|---:|---:|
+| **`ToolCall`** | `22.3%` → **`51.1%`**（`+28.8 pt`） | `1.340` → **`2.005`** | **`+49.6%`** |
+| **`zh-TW`** | `49.9%` → **`68.2%`**（`+18.3 pt`） | `1.909` → **`2.492`** | **`+30.5%`** |
+| `French/Multilingual` | `62.4%` → **`71.8%`** | `2.217` → **`2.606`** | `+17.5%` |
+| `English` | `59.9%` → **`67.9%`** | `2.166` → **`2.465`** | `+13.8%` |
+| `Code` | `62.2%` → **`68.2%`** | `2.236` → **`2.465`** | `+10.2%` |
+| `JSON/Math` | `69.1%` → **`75.2%`** | `2.479` → **`2.732`** | `+10.2%` |
+| **`OVERALL`** | `50.2%` → **`65.7%`** | `1.952` → **`2.421`**（`K5: 2.124 → 2.829`） | **`+24.0%`** |
+
+### 實機 A/B 基準（Run 0 基準 vs Run 1 CJK Band 0 vs Run 3 自訓草稿）
+
+| 測試項目 | Run 0（原基準） | Run 1（CJK Band 0 + `blackfrost`） | **Run 3（CJK Band 0 + `zh-TW/OC`）** | R3 vs R1 | R3 vs R0 |
+|---|---:|---:|---:|---:|---:|
+| `zh_prose_low_t0` | `67.90` | `69.20` | **`76.64`**（peak `77.95`） | **`+10.8%`** | **`+12.9%`** |
+| `zh_prose_high_t0` | `60.14` | `62.73` | **`65.98`** | **`+5.2%`** | **`+9.7%`** |
+| `openclaw_zh_emoji_t1` | `58.59` | `65.29` | **`67.08`**（peak `72.26`） | **`+2.7%`** | **`+14.5%`** |
+| `zh_code_t1` | `67.92` | **`74.97`** | `74.39`（peak `74.89`） | `-0.8%` | **`+9.5%`** |
+| `en_code_t0` | `76.32` | `75.38` | **`80.02`**（peak `80.05`） | **`+6.2%`** | **`+4.8%`** |
+| `ja_fallback_t0` | **`66.25`** | `65.03` | `62.09` | `-4.5%` | `-6.3%` |
+| **`conc_4_zh`（4 路併發 agg）** | `96.44` | `107.95` | **`118.31 agg tok/s`** | **`+9.6%`** | **`+22.7%`** |
+| **`post_vision_decode`** | `64.93` | `72.07` | **`77.40 tok/s`** | **`+7.4%`** | **`+19.2%`** |
+| `Tech2Wild C1`（10 類英文） | `99.4` | **`101.4`** | **`100.7`**（`json 115.8`, `format 115.5`, `coding 105.2`） | `-0.7` | `+1.3` |
+| 總體接受率（`/metrics`） | `31.6%` | `29.3%` | **`32.8%`** | **`+3.5 pt`** | **`+1.2 pt`** |
+| Pixtral Vision OCR | PASS | PASS | **`4/4` 全過（`misses=[]`）** | — | — |
+
+### 雙機 RoCE DDP 復現指令
+
+```bash
+# Stage 1: Dual-node on-policy rollout (3,200 x 512)
+python3 tools/gen_onpolicy_zhtw_oc.py \
+  --tekken-json /path/to/tekken.json \
+  --endpoints "http://127.0.0.1:8888/v1|6,http://<NODE2_IP>:8890/v1|12" \
+  --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --out-dir eagle3_zhtw_oc_data --num-seqs 3200 --seq-len 512 --resume
+
+# Stage 2: Split & run --dump-teacher-3tap on both nodes, merge into CHE30002 teacher_3tap.bin
+
+# Stage 3: 2-node NCCL RoCE DDP (run --rank 0 on node 1, --rank 1 on node 2)
+NCCL_IB_HCA=<HCA> NCCL_SOCKET_IFNAME=<IFACE> NCCL_CROSS_NIC=1 NCCL_IB_MERGE_NICS=1 \
+NCCL_NET=IB NCCL_IB_DISABLE=0 NCCL_CUMEM_ENABLE=0 NCCL_IGNORE_CPU_AFFINITY=1 NCCL_NVLS_ENABLE=0 \
+GLOO_IFACE=<IFACE> GLOO_SOCKET_IFNAME=<IFACE> \
+python3 -u tools/train_eagle3_v7_ddp.py \
+  --master-addr <NODE1_IP> --master-port 29520 --rank 0 --world-size 2 \
+  --model-dir /path/to/NemoChonk-Nano-95B-A7B-Heretic \
+  --teacher-bin eagle3_zhtw_oc_data/teacher_3tap.bin \
+  --manifest-jsonl eagle3_zhtw_oc_data/tokens_v7.manifest.jsonl \
+  --init-patch /path/to/eagle3_v7_blackfrost_wild_full3600.safetensors \
+  --out-dir eagle3_zhtw_oc_runs --epochs 3 --batch-size 8 --grad-accum 1 --lr 6e-5 --fc3tap-lr-mult 1.5 --ss-prob 0.25
+```
+
+### English Summary (Custom `zh-TW` + OpenClaw Tool-Calling Drafter)
+
+Trained a drop-in `210 MB` (`25` tensors, `0.0000` trunk KL delta) 3-Tap EAGLE-3 + HASS drafter on 2× NVIDIA DGX Spark (`GB10 sm_121a`, RoCE v2 NCCL DDP, `~2h25m` end-to-end) starting from `eagle3_v7_blackfrost_wild_full3600.safetensors` over `3,200` on-policy sequences (`1.64M` tokens). Held-out `E[L]@K3` jumped **`+49.6%` on `ToolCall` (`1.340 → 2.005`)**, **`+30.5%` on `zh-TW` (`1.909 → 2.492`)**, and **`+24.0%` overall (`1.952 → 2.421`, `K5: 2.829`)**. Combined with CJK Band 0, live speed jumped up to **`+22.7%` on 4-stream `zh-TW` (`96.44 → 118.31 agg tok/s`)**, **`+14.5%` on OpenClaw + Emoji**, **`+12.9%` on `zh_prose_low_t0`**, **`+19.2%` post-vision decode**, and **`80.02 tok/s` on `en_code_t0`** while holding **`100.7 tok/s` `Tech2Wild C1`** and **`4/4` Pixtral Vision OCR** (`misses=[]`). Download: [`momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW).
+
+
+---
+
+## `spark.cu v9.0` Port & A/B Benchmark (DGX Spark `GB10 sm_121a`)
+
+Ported all three local fixes on top of upstream `andginja/spark.cu` `v9.0` (`8957915333`) in [`patches/spark_cu_v9_visfix_cjk_multiimg.patch`](../patches/spark_cu_v9_visfix_cjk_multiimg.patch) (`8` files, `+189/-79`):
+
+1. **Pixtral Vision OCR fix**: `cv2 INTER_CUBIC` (`a = -0.75`) resampling + `PrefillResult::effective_prompt_tokens` propagation.
+2. **Multi-image limit & error surfacing**: `kMaxVisionImgTokens = 65536` + HTTP `500` JSON / SSE error chunk on scheduler/prefill failure.
+3. **4-Segment CJK / Symbol / Emoji Band 0 W2 shortlist**: `Band 0 = 156,546`, `MTP hot = 80,939` (`0.000` trunk KL, automatic full-262K fallback for Japanese/Korean/Cyrillic/Arabic).
+
+- **Binary**: `spark-cu-v9-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `11,038,256` B, SHA-256 `a1c15e26f161b781fb8fc1e3abe82a71f8a535d105965e0a43c2ef01ad22c3f6`)
+- **Config**: `NemoChonk-Nano-95B-A7B-Heretic` + `--preset v9-lossless` + `spectral_w1_hw1_v9.bin` (`26/28` MoE layers) + [`eagle3_v7_heretic_zhtw_oc.safetensors`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW) (`max_seq=262144`, `kv_tokens=2097152`, `max_batch=8`)
+
+| Benchmark (1× DGX Spark `GB10`) | `v7-lossless` (Run 3) | **`v9-lossless` (Run 4)** | Delta |
+|---|---:|---:|---:|
+| `zh_prose_low_t0` (median / peak) | `76.64` / `77.95 tok/s` | **`103.21` / `104.32 tok/s`** | **`+34.7%`** |
+| `zh_prose_high_t0` | `65.97 tok/s` | **`79.13 tok/s`** | **`+19.9%`** |
+| `openclaw_zh_emoji_t1` (median / peak) | `67.08` / `72.26 tok/s` | **`78.70` / `83.30 tok/s`** | **`+17.3%`** |
+| `zh_code_t1` | `74.39 tok/s` | **`85.58 tok/s`** | **`+15.0%`** |
+| `en_code_t0` | `80.02 tok/s` | **`93.60 tok/s`** | **`+17.0%`** |
+| `ja_fallback_t0` | `62.09 tok/s` | **`69.94 tok/s`** | **`+12.6%`** |
+| `conc_4_zh` (4-stream agg) | `118.31 agg tok/s` | **`131.51 agg tok/s`** | **`+11.2%`** |
+| **Tech2Wild C1 Median** (10-category) | `100.72 tok/s` | **`115.63 tok/s`** | **`+14.8%`** |
+| Cold 8K Prefill (`7,957` tok) | `1,709.6 ms` (`4,654 tok/s`) | **`1,398.1 ms` (`5,691 tok/s`)** | **`+22.3%`** |
+| **Warm 8K Prefix Cache** | `184.0 ms` (`43,252 tok/s`) | **`56.4 ms` (`141,123 tok/s`)** | **`3.26×`** |
+| Available RAM (`MemAvailable`) | `33.5–34.3 GiB` | **`47.4–49.0 GiB`** | **`+13.8~14.7 GiB`** |
+| Process RSS | `1,031 MiB` | **`702 MiB`** | `-32%` |
+| Pixtral Vision OCR (`fp8=1`, `1.67 GiB`) | `4/4` PASS | Single/Adjacent/OC `PASS` (`oc` `+30%` faster); live screenshot smoke `misses=[]` | — |
+| Tool Calling & Uncensored | PASS | **PASS** | Parity |
+
+> **Unit tests**: `test_spec_tree` passed `4/4` (BIT-EXACT); upstream `test_suffix_automaton` has 1 pre-existing upstream assertion mismatch at line 79 (`d4.match_len == 4 && d4.len == 5`).
+
+Prebuilt binary & reproducible launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark).

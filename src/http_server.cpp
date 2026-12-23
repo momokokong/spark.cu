@@ -1078,6 +1078,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        if (!stats.error.empty()) {
+            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            return;
+        }
         record_metrics(stats);
 
         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
@@ -1155,6 +1159,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (!stats.error.empty()) {
+        if (client_ok) {
+            std::string err_chunk =
+                "{\"error\":{\"message\":" + json_quote(stats.error) +
+                ",\"type\":\"server_error\",\"code\":\"prefill_error\"}}";
+            send_sse_data(fd, err_chunk);
+            send_sse_data(fd, "[DONE]");
+        }
+        return;
+    }
     parser.finish(emit_event);
     record_metrics(stats);
 
@@ -1376,6 +1390,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        if (!stats.error.empty()) {
+            send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
+            return;
+        }
         record_metrics(stats);
 
         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
@@ -1507,6 +1525,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    if (!stats.error.empty()) {
+        close_block();
+        if (client_ok) {
+            std::string err_ev =
+                "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":" +
+                json_quote(stats.error) + "}}";
+            send_anthropic_sse(fd, "error", err_ev);
+        }
+        return;
+    }
     parser.finish(emit_event);
     close_block();
     record_metrics(stats);
