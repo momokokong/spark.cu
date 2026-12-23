@@ -150,12 +150,16 @@ __global__ void moe_router_topk10_sorted_kernel(
 }
 
 // ============================================================================
-// 2. Adaptive Per-Token Mass-Threshold Top-K Router (Drop-in for score_space_kernel!)
-//    - Sorts top-10 descending by weight; keeps smallest k_keep in [k_min, top_k]
-//      whose cumulative unscaled probability mass >= mass_thresh (e.g., k_min=6, 0.88).
+// 2. Adaptive Per-Token Margin + Mass-Threshold Top-K Router (Drop-in for score_space_kernel!)
+//    - Sorts top-10 descending by weight; keeps ranks 0..k_min-1 unconditionally,
+//      and skips rank r >= k_min if:
+//        (ratio_thresh > 0 && p_r < ratio_thresh * p_0)  OR
+//        (mass_thresh < 1 && cumulative mass >= mass_thresh)
 //    - Pruned slots get expert_id = -1, weight = 0.0f.
-//    - Renormalizes kept weights by (sum_all / sum_kept) so sum(w_kept) == routed_scale.
-//    - When k_min >= top_k || mass_thresh >= 1.0f: 100% BIT-IDENTICAL to exact top-10!
+//    - If renorm == true: renormalizes kept weights so sum(w_kept) == routed_scale.
+//      If renorm == false: keeps exact original routing weights (sum_all denominator).
+//    - When k_min >= top_k || (mass_thresh >= 1.0f && ratio_thresh <= 0.0f):
+//      100% BIT-IDENTICAL to exact top-10!
 //    Grid = (T), Block = 256 threads
 // ============================================================================
 __global__ void moe_router_topk10_adaptive_kernel(
@@ -168,7 +172,9 @@ __global__ void moe_router_topk10_adaptive_kernel(
     int top_k,                               // 10
     int T,
     int k_min = 10,
-    float mass_thresh = 1.0f) {
+    float mass_thresh = 1.0f,
+    float ratio_thresh = 0.0f,
+    bool renorm = true) {
 
     const int t = blockIdx.x;
     if (t >= T) return;
@@ -188,7 +194,7 @@ __global__ void moe_router_topk10_adaptive_kernel(
         float* w_out = topk_weights + static_cast<size_t>(t) * top_k;
 
         // Exact bit-identical fast bypass when adaptive pruning is disabled!
-        if (k_min >= top_k || mass_thresh >= 1.0f) {
+        if (k_min >= top_k || (mass_thresh >= 1.0f && ratio_thresh <= 0.0f)) {
             float denom = 0.0f;
             for (int k = 0; k < top_k; ++k) denom += chosen_s[k];
             const float scale = (denom > 0.0f) ? (routed_scale / denom) : 0.0f;
@@ -209,22 +215,31 @@ __global__ void moe_router_topk10_adaptive_kernel(
         }
         moe_sort_desc_by_weight(ids, vals, top_k);
 
-        const int km = (k_min < 1) ? 1 : k_min;
+        const int km = (k_min < 1) ? 1 : ((k_min > top_k) ? top_k : k_min);
+        const bool use_mass  = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+        const bool use_ratio = (ratio_thresh > 0.0f);
         const float target_mass = mass_thresh * sum_all;
+        const float min_ratio_w = ratio_thresh * vals[0];
+
         float sum_kept = 0.0f;
-        int k_keep = top_k;
-        for (int k = 0; k < top_k; ++k) {
-            sum_kept += vals[k];
-            if (k + 1 >= km && sum_kept >= target_mass) {
-                k_keep = k + 1;
+        int k_keep = 0;
+        for (int r = 0; r < top_k; ++r) {
+            if (r >= km) {
+                if (use_mass && sum_kept >= target_mass) break;
+                if (use_ratio && vals[r] < min_ratio_w) break;
+            }
+            sum_kept += vals[r];
+            k_keep = r + 1;
+            if (use_mass && k_keep >= km && sum_kept >= target_mass) {
                 break;
             }
         }
 
-        const float renorm_scale = (sum_kept > 0.0f) ? (routed_scale / sum_kept) : 0.0f;
+        const float denom = renorm ? sum_kept : sum_all;
+        const float out_scale = (denom > 0.0f) ? (routed_scale / denom) : 0.0f;
         for (int k = 0; k < k_keep; ++k) {
             id_out[k] = ids[k];
-            w_out[k] = vals[k] * renorm_scale;
+            w_out[k] = vals[k] * out_scale;
         }
         for (int k = k_keep; k < top_k; ++k) {
             id_out[k] = -1;
@@ -257,7 +272,9 @@ __global__ void build_moe_dedup_union_m4_kernel(
     int T,
     int k_min = 6,
     float tail_thresh = 0.075f,
-    float mass_thresh = 0.0f) {
+    float mass_thresh = 0.0f,
+    float ratio_thresh = 0.0f,
+    bool renorm = true) {
 
     static_assert(MAX_M <= 8, "build_moe_dedup_union_m4_kernel uses uint8_t token mask (MAX_M <= 8)");
 
@@ -281,8 +298,9 @@ __global__ void build_moe_dedup_union_m4_kernel(
     __syncwarp();
 
     const int km = (k_min < 1) ? 1 : ((k_min > 10) ? 10 : k_min);
-    const bool use_mass = (mass_thresh > 0.0f && mass_thresh < 1.0f);
-    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass);
+    const bool use_mass  = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+    const bool use_ratio = (ratio_thresh > 0.0f);
+    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass || use_ratio);
 
     // Parallel Pass 1 + Pass 2a across lanes 0..T-1 (1 lane per token!)
     if (lane < T) {
@@ -297,9 +315,10 @@ __global__ void build_moe_dedup_union_m4_kernel(
         }
         s_sum_orig[t] = sum_orig;
         const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
+        const float min_ratio_w = ratio_thresh * ws[0];
 
-        if (!use_mass) {
-            // Exact legacy behavior when mass_thresh <= 0.0f || mass_thresh >= 1.0f
+        if (!use_mass && !use_ratio) {
+            // Exact legacy behavior when mass_thresh & ratio_thresh are disabled
             // Pass 1: all core ranks [0..km-1] enter the batch union mask
             for (int r = 0; r < km; ++r) {
                 int e = ids[r];
@@ -317,26 +336,33 @@ __global__ void build_moe_dedup_union_m4_kernel(
                 }
             }
         } else {
-            // Cumulative-mass-aware Pass 1 (Core Union): keep ranks 0..9 until
-            // (r + 1 >= km) && (cum_w >= mass_thresh * sum_orig), always keeping at least km experts.
+            // Margin + cumulative-mass-aware Pass 1 (Core Union):
+            // Keep ranks [0..km-1] unconditionally; for r >= km, stop if
+            // (use_mass && cum_w >= mass_thresh * sum_orig) OR (use_ratio && ws[r] < ratio_thresh * ws[0]).
             const float target_mass = mass_thresh * sum_orig;
             float cum_w = 0.0f;
-            int k_core = 10;
+            int k_core = 0;
             for (int r = 0; r < 10; ++r) {
+                if (r >= km) {
+                    if (use_mass && cum_w >= target_mass) break;
+                    if (use_ratio && ws[r] < min_ratio_w) break;
+                }
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
                     atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
                     cum_w += ws[r];
                 }
-                if ((r + 1 >= km) && (cum_w >= target_mass)) {
-                    k_core = r + 1;
+                k_core = r + 1;
+                if (use_mass && k_core >= km && cum_w >= target_mass) {
                     break;
                 }
             }
             // Pass 2a: promote any remaining strong tail rank [k_core..9] with frac >= tail_thresh
+            // (skipped if margin ratio rejects it!)
             for (int r = k_core; r < 10; ++r) {
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
+                    if (use_ratio && ws[r] < min_ratio_w) continue;
                     if (!prune_active || (tail_thresh > 0.0f && (ws[r] * inv_sum >= tail_thresh))) {
                         atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
                     }
@@ -366,8 +392,8 @@ __global__ void build_moe_dedup_union_m4_kernel(
             }
         }
         s_keep_bits[t] = keep_bits;
-        // Exact 1.0f when zero slots were pruned for token t (0-ULP bit preservation!)
-        s_renorm[t] = (keep_bits == orig_bits)
+        // Exact 1.0f when !renorm or when zero slots were pruned for token t (0-ULP bit preservation!)
+        s_renorm[t] = (!renorm || keep_bits == orig_bits)
             ? 1.0f
             : ((sum_kept > 0.0f) ? (s_sum_orig[t] / sum_kept) : 1.0f);
     }
@@ -416,25 +442,28 @@ __global__ void build_moe_dedup_union_m4_kernel(
 //    Launch: <<<1, 32>>>
 // ============================================================================
 __global__ void build_moe_dedup_union_m16_kernel(
-    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 16, sorted descending by weight per token)
+    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 64, sorted descending by weight per token)
     const float*   __restrict__ topk_w,   // [T * 10]
     int32_t* __restrict__ d_num_unique,   // [1]
-    int32_t* __restrict__ d_u_exp,        // [160]
-    int32_t* __restrict__ d_u_cnt,        // [160]
-    int32_t* __restrict__ d_u_toks,       // [160 * 16]
-    int32_t* __restrict__ d_u_slots,      // [160 * 16]
-    float*   __restrict__ d_u_rws,        // [160 * 16]
+    int32_t* __restrict__ d_u_exp,        // [512]
+    int32_t* __restrict__ d_u_cnt,        // [512]
+    int32_t* __restrict__ d_u_toks,       // [512 * max_cnt_stride]
+    int32_t* __restrict__ d_u_slots,      // [512 * max_cnt_stride]
+    float*   __restrict__ d_u_rws,        // [512 * max_cnt_stride]
     int T,
     int k_min = 6,
     float tail_thresh = 0.075f,
-    float mass_thresh = 0.0f) {
+    float mass_thresh = 0.0f,
+    int max_cnt_stride = 16,
+    float ratio_thresh = 0.0f,
+    bool renorm = true) {
 
     __shared__ uint32_t kept_mask[16];  // 512-bit batch-union mask
     __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
-    __shared__ int32_t  s_cnt[160];
-    __shared__ float    s_sum_orig[16];
-    __shared__ float    s_renorm[16];
-    __shared__ uint16_t s_keep_bits[16];
+    __shared__ int32_t  s_cnt[512];
+    __shared__ float    s_sum_orig[64];
+    __shared__ float    s_renorm[64];
+    __shared__ uint16_t s_keep_bits[64];
     __shared__ int32_t  s_U;
 
     const int lane = threadIdx.x; // launched <<<1, 32>>>
@@ -442,18 +471,19 @@ __global__ void build_moe_dedup_union_m16_kernel(
         if (lane == 0) *d_num_unique = 0;
         return;
     }
+    if (T > 64) T = 64;
 
     if (lane < 16) kept_mask[lane] = 0u;
     for (int e = lane; e < 512; e += 32) exp_to_u[e] = -1;
     __syncwarp();
 
     const int km = (k_min < 1) ? 1 : ((k_min > 10) ? 10 : k_min);
-    const bool use_mass = (mass_thresh > 0.0f && mass_thresh < 1.0f);
-    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass);
+    const bool use_mass  = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+    const bool use_ratio = (ratio_thresh > 0.0f);
+    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass || use_ratio);
 
-    // Parallel Pass 1 (Core Union) + Pass 2a (Strong Tail Promotion) across lanes 0..T-1
-    if (lane < T) {
-        const int t = lane;
+    // Parallel Pass 1 (Core Union) + Pass 2a (Strong Tail Promotion) across T <= 64 tokens
+    for (int t = lane; t < T; t += 32) {
         const int32_t* ids = topk_ids + t * 10;
         const float*   ws  = topk_w   + t * 10;
         float sum_orig = 0.0f;
@@ -464,9 +494,9 @@ __global__ void build_moe_dedup_union_m16_kernel(
         }
         s_sum_orig[t] = sum_orig;
         const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
+        const float min_ratio_w = ratio_thresh * ws[0];
 
-        if (!use_mass) {
-            // Exact legacy behavior when mass_thresh <= 0.0f || mass_thresh >= 1.0f
+        if (!use_mass && !use_ratio) {
             for (int r = 0; r < km; ++r) {
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
@@ -482,26 +512,28 @@ __global__ void build_moe_dedup_union_m16_kernel(
                 }
             }
         } else {
-            // Cumulative-mass-aware Pass 1 (Core Union): keep ranks 0..9 until
-            // (r + 1 >= km) && (cum_w >= mass_thresh * sum_orig), always keeping at least km experts.
             const float target_mass = mass_thresh * sum_orig;
             float cum_w = 0.0f;
-            int k_core = 10;
+            int k_core = 0;
             for (int r = 0; r < 10; ++r) {
+                if (r >= km) {
+                    if (use_mass && cum_w >= target_mass) break;
+                    if (use_ratio && ws[r] < min_ratio_w) break;
+                }
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
                     atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
                     cum_w += ws[r];
                 }
-                if ((r + 1 >= km) && (cum_w >= target_mass)) {
-                    k_core = r + 1;
+                k_core = r + 1;
+                if (use_mass && k_core >= km && cum_w >= target_mass) {
                     break;
                 }
             }
-            // Pass 2a: promote any remaining strong tail rank [k_core..9] with frac >= tail_thresh
             for (int r = k_core; r < 10; ++r) {
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
+                    if (use_ratio && ws[r] < min_ratio_w) continue;
                     if (!prune_active || (tail_thresh > 0.0f && (ws[r] * inv_sum >= tail_thresh))) {
                         atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
                     }
@@ -511,9 +543,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     }
     __syncwarp();
 
-    // Parallel Pass 2b (Free Union Keep!) + Pass 3 (Exact Energy Renorm) across lanes 0..T-1
-    if (lane < T) {
-        const int t = lane;
+    // Parallel Pass 2b (Free Union Keep!) + Pass 3 (Exact Energy Renorm) across T <= 64 tokens
+    for (int t = lane; t < T; t += 32) {
         const int32_t* ids = topk_ids + t * 10;
         const float*   ws  = topk_w   + t * 10;
         uint16_t orig_bits = 0u;
@@ -531,13 +562,13 @@ __global__ void build_moe_dedup_union_m16_kernel(
             }
         }
         s_keep_bits[t] = keep_bits;
-        s_renorm[t] = (keep_bits == orig_bits)
+        s_renorm[t] = (!renorm || keep_bits == orig_bits)
             ? 1.0f
             : ((sum_kept > 0.0f) ? (s_sum_orig[t] / sum_kept) : 1.0f);
     }
     __syncwarp();
 
-    // Pass 4: Compact dedup emission (exact layout for moe_mxfp4_w1/w2_dedup_m16_h2_kernel!)
+    // Pass 4: Compact dedup emission (exact layout for moe_mxfp4_w1/w2_dedup_m16 & sparse persistent W2!)
     if (lane == 0) {
         int U = 0;
         for (int t = 0; t < T; ++t) {
@@ -556,10 +587,12 @@ __global__ void build_moe_dedup_union_m16_kernel(
                     s_cnt[u] = 0;
                 }
                 const int c = s_cnt[u];
-                d_u_toks[u * 16 + c]  = t;
-                d_u_slots[u * 16 + c] = s;
-                d_u_rws[u * 16 + c]   = topk_w[s] * renorm;
-                s_cnt[u] = c + 1;
+                if (c < max_cnt_stride) {
+                    d_u_toks[u * max_cnt_stride + c]  = t;
+                    d_u_slots[u * max_cnt_stride + c] = s;
+                    d_u_rws[u * max_cnt_stride + c]   = topk_w[s] * renorm;
+                    s_cnt[u] = c + 1;
+                }
             }
         }
         s_U = U;
@@ -582,13 +615,23 @@ __global__ void build_moe_dedup_union_m16_kernel(
 //        run leaner k_min with batch-union free reuse restoring shared tail experts!
 // ============================================================================
 enum class MoeLayerScheduleMode : int {
-    Flat           = 0, // Constant base_k_min across all 28 layers (100% backward-compatible)
-    UShapeMild     = 1, // Edges (0..3, 24..27): base+1; Interior (4..23): base-1  (avg 5.57 @ base=6)
-    UShapeFast     = 2, // Edges (0..3, 24..27): base;   Interior (4..23): base-1  (avg 5.29 @ base=6)
-    UShapeTurbo    = 3, // Outer (0..2, 25..27): base; Mid (3, 24): base-1; Deep (4..23): base-2 (avg 4.50 @ base=6)
-    EarlyHeavy     = 4, // Early (0..5): base+1; Interior (6..21): base-1; Late (22..27): base (avg 5.64 @ base=6)
-    LosslessUShape = 5  // Edges (0..3, 24..27): min(8, base+2) [never < base]; Interior (4..23): base (avg 6.57 @ base=6, 5.57 @ base=5)
+    Flat            = 0, // Constant base_k_min across all 28 layers (100% backward-compatible)
+    UShapeMild      = 1, // Edges (0..3, 24..27): base+1; Interior (4..23): base-1  (avg 5.57 @ base=6)
+    UShapeFast      = 2, // Edges (0..3, 24..27): base;   Interior (4..23): base-1  (avg 5.29 @ base=6)
+    UShapeTurbo     = 3, // Outer (0..2, 25..27): base; Mid (3, 24): base-1; Deep (4..23): base-2 (avg 4.50 @ base=6)
+    EarlyHeavy      = 4, // Early (0..5): base+1; Interior (6..21): base-1; Late (22..27): base (avg 5.64 @ base=6)
+    LosslessUShape  = 5, // Edges (0..3, 24..27): min(8, base+2) [never < base]; Interior (4..23): base (avg 6.57 @ base=6, 5.57 @ base=5)
+    V9EdgeProtected = 6  // V9 Edge-Protected: Edges (0..4, 24..27) = 9, Middle (5..23) = 6 (avg_k_min=6.96, avg_k~7.3 @ dKL~+0.003)
 };
+
+// V9 Edge-Protected Adaptive Top-k Helper:
+//   - Returns 9 for sensitive edge MoE layers (0..4, 24..27)
+//   - Returns 6 for interior MoE layers (5..23)
+//   - Returns 10 for MTP / negative layer index
+__host__ __device__ __forceinline__ int v9_edge_protected_k_min(int moe_layer_idx) {
+    if (moe_layer_idx < 0) return 10;
+    return (moe_layer_idx <= 4 || moe_layer_idx >= 24) ? 9 : 6;
+}
 
 __host__ __device__ __forceinline__ int compute_layer_k_min(
     int moe_slot,
@@ -630,6 +673,10 @@ __host__ __device__ __forceinline__ int compute_layer_k_min(
             const bool is_edge = (moe_slot < 4) || (moe_slot >= num_moe_layers - 4);
             const int edge_k = (base + 2 <= 8) ? (base + 2) : ((base > 8) ? base : 8);
             k = is_edge ? edge_k : base;
+            break;
+        }
+        case 6: { // V9EdgeProtected: edges (0..4, 24..27) = 9, middle (5..23) = 6
+            k = v9_edge_protected_k_min(moe_slot);
             break;
         }
         default:

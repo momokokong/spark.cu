@@ -285,10 +285,17 @@ public:
     int32_t special_token_id(std::string_view name) const;
 
     // Exact Tekken v15 BPE encoding (never splits control tokens inside raw text).
+    // Uses thread-safe per-thread L2 memoization + parallel multi-threaded chunk
+    // encoding when text.size() > 8192 bytes (100% bit-exact with single-thread!).
     std::vector<int32_t> encode(std::string_view text,
                                 bool add_bos = false,
                                 bool add_eos = false) const;
     void encode_into(std::string_view text, std::vector<int32_t>& out) const;
+
+    // Single-threaded uncached reference encode (useful for exact parity verification).
+    std::vector<int32_t> encode_single_thread(std::string_view text,
+                                              bool add_bos = false,
+                                              bool add_eos = false) const;
 
     // Exact raw-bytes view for a single token ID (empty if out of range or skipped).
     std::string_view token_bytes(int32_t id, bool skip_special_tokens = false) const;
@@ -329,12 +336,18 @@ private:
         int32_t  rank = -1; // -1 = empty slot
     };
 
-    static uint64_t hash_bytes(const char* p, size_t len);
-    int32_t lookup_rank(const char* p, size_t len) const;
+    static uint64_t hash_bytes(const char* p, size_t len) noexcept;
+    int32_t lookup_rank(const char* p, size_t len) const noexcept;
     void bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
+    void bpe_encode_piece_cached(std::string_view piece, std::vector<int32_t>& out) const;
+    void encode_into_impl(std::string_view text,
+                          bool allow_parallel,
+                          bool use_cache,
+                          std::vector<int32_t>& out) const;
     void build_hash_table();
 
     bool loaded_ = false;
+    uint64_t cache_gen_id_ = 0;
     int32_t vocab_size_ = 262144;
     int32_t num_special_tokens_ = 1000;
     std::string version_;

@@ -355,7 +355,7 @@ __global__ void __launch_bounds__(128, 4) dsa_indexer_score_kernel(
 //        * Pass 1 caches P0-matching candidates (when p0_count <= 8192) into SMEM -> 0 DRAM reads in Pass 2!
 //        * Deterministic ascending-order compaction: 1024 elems/iter, 1 __syncthreads() per 1024 elems!
 // ============================================================================
-template <bool HAS_TREE_MASK>
+template <bool HAS_TREE_MASK, int SMEM_CAP = 8192>
 __device__ __forceinline__ void dsa_select_topk_impl(
     const float* __restrict__ srow,
     int32_t* __restrict__ out_row,
@@ -381,7 +381,7 @@ __device__ __forceinline__ void dsa_select_topk_impl(
         else return (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u);
     };
 
-    const bool use_smem = (seq_len <= 8192);
+    const bool use_smem = (seq_len <= SMEM_CAP);
     const bool f4_aligned = ((reinterpret_cast<uintptr_t>(srow) & 15u) == 0u);
 
     if (tid == 0) {
@@ -497,13 +497,13 @@ __device__ __forceinline__ void dsa_select_topk_impl(
     __syncthreads();
     {
         const uint32_t cur_prefix = prefix_val;
-        const bool cache_cand = (!use_smem) && (p0_count <= 8192u);
+        const bool cache_cand = (!use_smem) && (p0_count <= static_cast<uint32_t>(SMEM_CAP));
         auto proc_p1 = [&](uint32_t key) {
             if ((key & 0xFFE00000u) == cur_prefix) {
                 atomicAdd(&hist[(key >> 10) & 0x7FFu], 1u);
                 if (cache_cand) {
                     const uint32_t slot = atomicAdd(&cand_cnt, 1u);
-                    if (slot < 8192u) s_keys[slot] = key;
+                    if (slot < static_cast<uint32_t>(SMEM_CAP)) s_keys[slot] = key;
                 }
             }
         };
@@ -552,8 +552,8 @@ __device__ __forceinline__ void dsa_select_topk_impl(
                 const uint32_t key = s_keys[s];
                 if ((key & 0xFFFFFC00u) == cur_prefix) atomicAdd(&hist[key & 0x3FFu], 1u);
             }
-        } else if (p0_count <= 8192u) {
-            const uint32_t n_cand = min(cand_cnt, 8192u);
+        } else if (p0_count <= static_cast<uint32_t>(SMEM_CAP)) {
+            const uint32_t n_cand = min(cand_cnt, static_cast<uint32_t>(SMEM_CAP));
             for (uint32_t i = tid; i < n_cand; i += 256) {
                 const uint32_t key = s_keys[i];
                 if ((key & 0xFFFFFC00u) == cur_prefix) atomicAdd(&hist[key & 0x3FFu], 1u);
@@ -711,11 +711,69 @@ __global__ void dsa_indexer_select_topk_kernel(
     __shared__ uint32_t cand_cnt;
     __shared__ int remaining;
 
-    dsa_select_topk_impl<false>(
+    dsa_select_topk_impl<false, 8192>(
         scores + static_cast<size_t>(t) * score_stride, out_row,
         seq_len, topk, pos_start, 0u,
         s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
     if (tid == 0) topk_len[t] = topk;
+}
+
+// High-occupancy 4-CTA/SM (24.5 KiB SMEM vs 41 KiB) exact FP32 Top-K for seq_len <= 4096!
+__global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_4k_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T) {
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (seq_len <= topk) {
+        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) topk_len[t] = seq_len;
+        return;
+    }
+
+    __shared__ uint32_t s_keys[4096];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sums[8];
+    __shared__ int warp_cnt[2][8];
+    __shared__ uint32_t prefix_val;
+    __shared__ uint32_t p0_count;
+    __shared__ uint32_t cand_cnt;
+    __shared__ int remaining;
+
+    dsa_select_topk_impl<false, 4096>(
+        scores + static_cast<size_t>(t) * score_stride, out_row,
+        seq_len, topk, pos_start, 0u,
+        s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
+    if (tid == 0) topk_len[t] = topk;
+}
+
+inline void launch_dsa_indexer_select_topk(
+    const float* scores,
+    int32_t* topk_out,
+    int32_t* topk_len,
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    cudaStream_t stream = 0) {
+    if (T <= 0) return;
+    if (pos_start + T <= 4096) {
+        dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
+            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
+    } else {
+        dsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
+            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
+    }
 }
 
 // ============================================================================
@@ -1115,7 +1173,7 @@ __global__ void dsa_indexer_select_topk_dpos_kernel(
     __shared__ uint32_t cand_cnt;
     __shared__ int remaining;
 
-    dsa_select_topk_impl<false>(
+    dsa_select_topk_impl<false, 8192>(
         scores + static_cast<size_t>(t) * score_stride, out_row,
         seq_len, topk, pos_start, 0u,
         s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
@@ -1714,6 +1772,182 @@ __global__ void dsa_kv_compact_alt_kernel(
     if (tid == 0) {
         idx_k_scale[phys_dst] = idx_k_scale[phys_src];
     }
+}
+
+// ============================================================================
+// V9 Wave A2: Device-Pointer Tree-Mask DSA Overloads (1-Graph CUDA 13 IF/ELSE)
+//   Reads `const uint64_t* d_packed_anc_masks` from device memory so ONE
+//   captured trunk graph handles BOTH Chain (*d_packed_anc_masks == 0ULL or
+//   causal mask) AND arbitrary Tree topologies (T <= 8) with ZERO trunk dup!
+// ============================================================================
+__device__ __forceinline__ uint32_t dsa_load_tree_mask_t(
+    const uint64_t* __restrict__ d_packed_anc_masks, int t) {
+    if (d_packed_anc_masks == nullptr) {
+        return (1u << (t + 1)) - 1u;
+    }
+    const uint64_t packed = *d_packed_anc_masks;
+    if (packed == 0ULL) {
+        return (1u << (t + 1)) - 1u;
+    }
+    return static_cast<uint32_t>((packed >> (t * 8)) & 0xFFu);
+}
+
+__global__ void __launch_bounds__(128, 4) dsa_indexer_score_tree_dpos_devmask_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_tilde,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const float* __restrict__ k_cache_scale,
+    float* __restrict__ scores_out,
+    const int32_t* __restrict__ d_pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    const uint64_t* __restrict__ d_packed_anc_masks,
+    const int32_t* __restrict__ page_table = nullptr) {
+
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int pos_start = *d_pos_start;
+    const uint32_t mask_t = dsa_load_tree_mask_t(d_packed_anc_masks, t);
+    if (pos_start + __popc(mask_t) <= topk) return;
+
+    const int pos_t = pos_start + t;
+    dsa_indexer_score_gridstride_impl<true>(
+        q_fp8 + static_cast<size_t>(t) * 512,
+        w_tilde + t * 4,
+        k_cache_fp8, k_cache_scale,
+        scores_out + static_cast<size_t>(t) * score_stride,
+        pos_start, pos_t, t, mask_t, page_table);
+}
+
+__global__ void dsa_indexer_select_topk_tree_dpos_devmask_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    const int32_t* __restrict__ d_pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    const uint64_t* __restrict__ d_packed_anc_masks) {
+
+    const int pos_start = *d_pos_start;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const uint32_t mask_t = dsa_load_tree_mask_t(d_packed_anc_masks, t);
+    const int valid_cnt = pos_start + __popc(mask_t);
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (valid_cnt <= topk) {
+        for (int i = tid; i < pos_start; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) {
+            int w = pos_start;
+            uint32_t m = mask_t;
+            while (m != 0u) {
+                int bit = __ffs(static_cast<int>(m)) - 1;
+                m &= (m - 1u);
+                out_row[w++] = pos_start + bit;
+            }
+            topk_len[t] = valid_cnt;
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_keys[8192];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sums[8];
+    __shared__ int warp_cnt[2][8];
+    __shared__ uint32_t prefix_val;
+    __shared__ uint32_t p0_count;
+    __shared__ uint32_t cand_cnt;
+    __shared__ int remaining;
+
+    dsa_select_topk_impl<true>(
+        scores + static_cast<size_t>(t) * score_stride, out_row,
+        seq_len, topk, pos_start, mask_t,
+        s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
+    if (tid == 0) topk_len[t] = topk;
+}
+
+// Host launcher: Device-pointer tree-mask DSA (Indexer Score + Top-K + optional Sparse-MQA).
+// Passing Q_in == nullptr or O_out == nullptr runs only Indexer Score + Top-K (e.g. for Split-K MQA).
+template <bool FP8_KV = true>
+inline cudaError_t launch_dsa_tree_mqa_devmask(
+    const uint8_t*       q_idx_fp8,          // [T, 4, 128] FP8
+    const float*         w_tilde,            // [T, 4] FP32
+    const uint8_t*       idx_k_cache_fp8,    // [pool_tokens, 128] FP8
+    const float*         idx_k_cache_scale,  // [pool_tokens] FP32
+    float*               scores_scratch,     // [T, score_stride] FP32
+    int32_t*             topk_indices,       // [T, topk]
+    int32_t*             topk_lens,          // [T]
+    const __nv_bfloat16* Q_in,               // [T, 16, 256] BF16 (nullable to skip MQA stage)
+    const Fp8KvRow528*   kv_fp8,             // [pool_tokens] (if FP8_KV)
+    const __nv_bfloat16* K_bf16,             // [pool_tokens, 256] (if !FP8_KV)
+    const __nv_bfloat16* V_bf16,             // [pool_tokens, 256] (if !FP8_KV)
+    __nv_bfloat16*       O_out,              // [T, 16, 256] BF16 (nullable to skip MQA stage)
+    const int32_t*       d_pos_start,        // [1] device KV start pos
+    const uint64_t*      d_packed_anc_masks, // [1] device 8-bit/node ancestor mask (0ULL => causal chain)
+    int                  score_stride,
+    int                  topk,
+    int                  T,
+    const int32_t*       page_table = nullptr,
+    cudaStream_t         stream = nullptr) {
+
+    if (T <= 0) return cudaSuccess;
+    dsa_indexer_score_tree_dpos_devmask_kernel<<<dim3(128u, static_cast<uint32_t>(T)), 128u, 0, stream>>>(
+        q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+        scores_scratch, d_pos_start, score_stride, topk, T, d_packed_anc_masks, page_table);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    dsa_indexer_select_topk_tree_dpos_devmask_kernel<<<static_cast<uint32_t>(T), 256u, 0, stream>>>(
+        scores_scratch, topk_indices, topk_lens, d_pos_start, score_stride, topk, T, d_packed_anc_masks);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    if (Q_in != nullptr && O_out != nullptr) {
+        dsa_sparse_mqa_kernel<FP8_KV><<<static_cast<uint32_t>(T), 512u, 0, stream>>>(
+            Q_in, kv_fp8, K_bf16, V_bf16, topk_indices, topk_lens, O_out, topk, T, page_table);
+        err = cudaGetLastError();
+    }
+    return err;
+}
+
+inline cudaError_t launch_dsa_tree_mqa_devmask(
+    bool                 fp8_kv,
+    const uint8_t*       q_idx_fp8,
+    const float*         w_tilde,
+    const uint8_t*       idx_k_cache_fp8,
+    const float*         idx_k_cache_scale,
+    float*               scores_scratch,
+    int32_t*             topk_indices,
+    int32_t*             topk_lens,
+    const __nv_bfloat16* Q_in,
+    const Fp8KvRow528*   kv_fp8,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    __nv_bfloat16*       O_out,
+    const int32_t*       d_pos_start,
+    const uint64_t*      d_packed_anc_masks,
+    int                  score_stride,
+    int                  topk,
+    int                  T,
+    const int32_t*       page_table = nullptr,
+    cudaStream_t         stream = nullptr) {
+    if (fp8_kv) {
+        return launch_dsa_tree_mqa_devmask<true>(
+            q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+            scores_scratch, topk_indices, topk_lens,
+            Q_in, kv_fp8, K_bf16, V_bf16, O_out,
+            d_pos_start, d_packed_anc_masks, score_stride, topk, T, page_table, stream);
+    }
+    return launch_dsa_tree_mqa_devmask<false>(
+        q_idx_fp8, w_tilde, idx_k_cache_fp8, idx_k_cache_scale,
+        scores_scratch, topk_indices, topk_lens,
+        Q_in, kv_fp8, K_bf16, V_bf16, O_out,
+        d_pos_start, d_packed_anc_masks, score_stride, topk, T, page_table, stream);
 }
 
 } // namespace chonk::kernels

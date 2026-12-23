@@ -194,3 +194,38 @@ python3 -u tools/train_eagle3_v7_ddp.py \
 ### English Summary (Custom `zh-TW` + OpenClaw Tool-Calling Drafter)
 
 Trained a drop-in `210 MB` (`25` tensors, `0.0000` trunk KL delta) 3-Tap EAGLE-3 + HASS drafter on 2× NVIDIA DGX Spark (`GB10 sm_121a`, RoCE v2 NCCL DDP, `~2h25m` end-to-end) starting from `eagle3_v7_blackfrost_wild_full3600.safetensors` over `3,200` on-policy sequences (`1.64M` tokens). Held-out `E[L]@K3` jumped **`+49.6%` on `ToolCall` (`1.340 → 2.005`)**, **`+30.5%` on `zh-TW` (`1.909 → 2.492`)**, and **`+24.0%` overall (`1.952 → 2.421`, `K5: 2.829`)**. Combined with CJK Band 0, live speed jumped up to **`+22.7%` on 4-stream `zh-TW` (`96.44 → 118.31 agg tok/s`)**, **`+14.5%` on OpenClaw + Emoji**, **`+12.9%` on `zh_prose_low_t0`**, **`+19.2%` post-vision decode**, and **`80.02 tok/s` on `en_code_t0`** while holding **`100.7 tok/s` `Tech2Wild C1`** and **`4/4` Pixtral Vision OCR** (`misses=[]`). Download: [`momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW).
+
+
+---
+
+## `spark.cu v9.0` Port & A/B Benchmark (DGX Spark `GB10 sm_121a`)
+
+Ported all three local fixes on top of upstream `andginja/spark.cu` `v9.0` (`8957915333`) in [`patches/spark_cu_v9_visfix_cjk_multiimg.patch`](../patches/spark_cu_v9_visfix_cjk_multiimg.patch) (`8` files, `+189/-79`):
+
+1. **Pixtral Vision OCR fix**: `cv2 INTER_CUBIC` (`a = -0.75`) resampling + `PrefillResult::effective_prompt_tokens` propagation.
+2. **Multi-image limit & error surfacing**: `kMaxVisionImgTokens = 65536` + HTTP `500` JSON / SSE error chunk on scheduler/prefill failure.
+3. **4-Segment CJK / Symbol / Emoji Band 0 W2 shortlist**: `Band 0 = 156,546`, `MTP hot = 80,939` (`0.000` trunk KL, automatic full-262K fallback for Japanese/Korean/Cyrillic/Arabic).
+
+- **Binary**: `spark-cu-v9-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `11,038,256` B, SHA-256 `a1c15e26f161b781fb8fc1e3abe82a71f8a535d105965e0a43c2ef01ad22c3f6`)
+- **Config**: `NemoChonk-Nano-95B-A7B-Heretic` + `--preset v9-lossless` + `spectral_w1_hw1_v9.bin` (`26/28` MoE layers) + [`eagle3_v7_heretic_zhtw_oc.safetensors`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW) (`max_seq=262144`, `kv_tokens=2097152`, `max_batch=8`)
+
+| Benchmark (1× DGX Spark `GB10`) | `v7-lossless` (Run 3) | **`v9-lossless` (Run 4)** | Delta |
+|---|---:|---:|---:|
+| `zh_prose_low_t0` (median / peak) | `76.64` / `77.95 tok/s` | **`103.21` / `104.32 tok/s`** | **`+34.7%`** |
+| `zh_prose_high_t0` | `65.97 tok/s` | **`79.13 tok/s`** | **`+19.9%`** |
+| `openclaw_zh_emoji_t1` (median / peak) | `67.08` / `72.26 tok/s` | **`78.70` / `83.30 tok/s`** | **`+17.3%`** |
+| `zh_code_t1` | `74.39 tok/s` | **`85.58 tok/s`** | **`+15.0%`** |
+| `en_code_t0` | `80.02 tok/s` | **`93.60 tok/s`** | **`+17.0%`** |
+| `ja_fallback_t0` | `62.09 tok/s` | **`69.94 tok/s`** | **`+12.6%`** |
+| `conc_4_zh` (4-stream agg) | `118.31 agg tok/s` | **`131.51 agg tok/s`** | **`+11.2%`** |
+| **Tech2Wild C1 Median** (10-category) | `100.72 tok/s` | **`115.63 tok/s`** | **`+14.8%`** |
+| Cold 8K Prefill (`7,957` tok) | `1,709.6 ms` (`4,654 tok/s`) | **`1,398.1 ms` (`5,691 tok/s`)** | **`+22.3%`** |
+| **Warm 8K Prefix Cache** | `184.0 ms` (`43,252 tok/s`) | **`56.4 ms` (`141,123 tok/s`)** | **`3.26×`** |
+| Available RAM (`MemAvailable`) | `33.5–34.3 GiB` | **`47.4–49.0 GiB`** | **`+13.8~14.7 GiB`** |
+| Process RSS | `1,031 MiB` | **`702 MiB`** | `-32%` |
+| Pixtral Vision OCR (`fp8=1`, `1.67 GiB`) | `4/4` PASS | Single/Adjacent/OC `PASS` (`oc` `+30%` faster); live screenshot smoke `misses=[]` | — |
+| Tool Calling & Uncensored | PASS | **PASS** | Parity |
+
+> **Unit tests**: `test_spec_tree` passed `4/4` (BIT-EXACT); upstream `test_suffix_automaton` has 1 pre-existing upstream assertion mismatch at line 79 (`d4.match_len == 4 && d4.len == 5`).
+
+Prebuilt binary & reproducible launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark).

@@ -631,6 +631,251 @@ __global__ void __launch_bounds__(256) clamped_relu2_bf16_to_nvfp4_kernel(
         v, scale_mult, enc_scale, row, k_blk, k_blocks_padded, data_blk, dst_e2m1, dst_scales);
 }
 
+// ============================================================================
+// 4b. V9 Single-Pass Fused `WHT16 -> NVFP4` & `ClampedReLU2 + WHT16 -> NVFP4`
+//     Eliminates BOTH `d_x_wht_bf16_` intermediate DRAM round-trip AND the
+//     amax reduction pass (2.74x-3.06x faster than prep_wht16 + amax + pack!).
+//     - Orthonormal 16-point WHT (H_16 / 4) computed purely in registers (0 SMEM, 0 spills)
+//     - Directly writes 64-bit coalesced E2M1 + 128x4 swizzled UE4M3 scales
+//     - Supports unaligned `rows_valid <= rows_pad` with zero-padded tail rows in 1 pass
+// ============================================================================
+__device__ __forceinline__ void nvfp4_wht16_bfly(float& a, float& b) {
+    const float s = a + b;
+    const float d = a - b;
+    a = s;
+    b = d;
+}
+
+__global__ void __launch_bounds__(256) nvfp4_wht16_bf16_amax_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int rows_valid,
+    int K,
+    uint32_t* __restrict__ d_amax_u32) {
+
+    const size_t k_blocks = static_cast<size_t>(K >> 4);
+    const size_t total_blks = static_cast<size_t>(rows_valid) * k_blocks;
+    const size_t tid_global = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_bf16);
+
+    float amax = 0.0f;
+    for (size_t blk = tid_global; blk < total_blks; blk += stride) {
+        const uint4 w0 = chonk::kernels::ld_nc_u4(src_u4 + blk * 2 + 0);
+        const uint4 w1 = chonk::kernels::ld_nc_u4(src_u4 + blk * 2 + 1);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.y));
+        const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.z));
+        const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.w));
+        const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.x));
+        const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.y));
+        const float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.z));
+        const float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.w));
+        float v[16] = {
+            a0.x, a0.y, a1.x, a1.y, a2.x, a2.y, a3.x, a3.y,
+            b0.x, b0.y, b1.x, b1.y, b2.x, b2.y, b3.x, b3.y
+        };
+        nvfp4_wht16_bfly(v[0],  v[1]);  nvfp4_wht16_bfly(v[2],  v[3]);
+        nvfp4_wht16_bfly(v[4],  v[5]);  nvfp4_wht16_bfly(v[6],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[9]);  nvfp4_wht16_bfly(v[10], v[11]);
+        nvfp4_wht16_bfly(v[12], v[13]); nvfp4_wht16_bfly(v[14], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[2]);  nvfp4_wht16_bfly(v[1],  v[3]);
+        nvfp4_wht16_bfly(v[4],  v[6]);  nvfp4_wht16_bfly(v[5],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[10]); nvfp4_wht16_bfly(v[9],  v[11]);
+        nvfp4_wht16_bfly(v[12], v[14]); nvfp4_wht16_bfly(v[13], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[4]);  nvfp4_wht16_bfly(v[1],  v[5]);
+        nvfp4_wht16_bfly(v[2],  v[6]);  nvfp4_wht16_bfly(v[3],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[12]); nvfp4_wht16_bfly(v[9],  v[13]);
+        nvfp4_wht16_bfly(v[10], v[14]); nvfp4_wht16_bfly(v[11], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[8]);  nvfp4_wht16_bfly(v[1],  v[9]);
+        nvfp4_wht16_bfly(v[2],  v[10]); nvfp4_wht16_bfly(v[3],  v[11]);
+        nvfp4_wht16_bfly(v[4],  v[12]); nvfp4_wht16_bfly(v[5],  v[13]);
+        nvfp4_wht16_bfly(v[6],  v[14]); nvfp4_wht16_bfly(v[7],  v[15]);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    }
+    amax *= 0.25f;
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_warp[8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) s_warp[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float val = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, off));
+        }
+        if (lane == 0 && val > 0.0f) {
+            atomicMax(d_amax_u32, __float_as_uint(val));
+        }
+    }
+}
+
+template <bool APPLY_CLAMPED_RELU2>
+__global__ void __launch_bounds__(256) fused_wht16_to_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    uint8_t* __restrict__ dst_e2m1,
+    __nv_fp8_e4m3* __restrict__ dst_scales,
+    float* __restrict__ d_global_scale,
+    int rows_valid,
+    int rows_pad,
+    int K,
+    float clamp_scale,
+    float fixed_amax,
+    const uint32_t* __restrict__ d_amax_u32 = nullptr) {
+
+    const float amax = APPLY_CLAMPED_RELU2
+                           ? (4.0f * clamp_scale * clamp_scale)
+                           : ((d_amax_u32 != nullptr) ? __uint_as_float(*d_amax_u32) : fixed_amax);
+    const float global_scale = (amax > 0.0f) ? (amax * (1.0f / kNvfp4GlobalDiv)) : 1.0f;
+    const float scale_mult   = (amax > 0.0f) ? (kNvfp4E4M3Max / amax) : 0.0f;
+    const float enc_scale    = (amax > 0.0f) ? (kNvfp4GlobalDiv / amax) : 0.0f;
+
+    if (blockIdx.x == 0 && threadIdx.x == 0 && d_global_scale != nullptr) {
+        *d_global_scale = global_scale;
+    }
+
+    const int k_blocks        = K >> 4;
+    const int k_blocks_padded = static_cast<int>(nvfp4_pad4(k_blocks));
+    const int rows_alloc      = static_cast<int>(nvfp4_pad128(rows_pad));
+    const size_t total_blks   = static_cast<size_t>(rows_alloc) * static_cast<size_t>(k_blocks_padded);
+
+    const size_t blk = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (blk >= total_blks) return;
+
+    const int row   = static_cast<int>(blk / static_cast<size_t>(k_blocks_padded));
+    const int k_blk = static_cast<int>(blk - static_cast<size_t>(row) * static_cast<size_t>(k_blocks_padded));
+
+    if (row >= rows_valid || k_blk >= k_blocks) {
+        dst_scales[nvfp4_scale_offset(row, k_blk, k_blocks_padded)] = __nv_fp8_e4m3(0.0f);
+        if (row < rows_pad && k_blk < k_blocks) {
+            const size_t data_blk = static_cast<size_t>(row) * static_cast<size_t>(k_blocks) +
+                                    static_cast<size_t>(k_blk);
+            reinterpret_cast<uint2*>(dst_e2m1)[data_blk] = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
+    const size_t data_blk = static_cast<size_t>(row) * static_cast<size_t>(k_blocks) +
+                            static_cast<size_t>(k_blk);
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_bf16);
+    const uint4 w0 = chonk::kernels::ld_nc_u4(src_u4 + data_blk * 2 + 0);
+    const uint4 w1 = chonk::kernels::ld_nc_u4(src_u4 + data_blk * 2 + 1);
+
+    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.x));
+    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.y));
+    const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.z));
+    const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.w));
+    const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.x));
+    const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.y));
+    const float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.z));
+    const float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.w));
+
+    float v[16];
+    if constexpr (APPLY_CLAMPED_RELU2) {
+        v[0]  = chonk::kernels::clamped_relu2(a0.x, clamp_scale);
+        v[1]  = chonk::kernels::clamped_relu2(a0.y, clamp_scale);
+        v[2]  = chonk::kernels::clamped_relu2(a1.x, clamp_scale);
+        v[3]  = chonk::kernels::clamped_relu2(a1.y, clamp_scale);
+        v[4]  = chonk::kernels::clamped_relu2(a2.x, clamp_scale);
+        v[5]  = chonk::kernels::clamped_relu2(a2.y, clamp_scale);
+        v[6]  = chonk::kernels::clamped_relu2(a3.x, clamp_scale);
+        v[7]  = chonk::kernels::clamped_relu2(a3.y, clamp_scale);
+        v[8]  = chonk::kernels::clamped_relu2(b0.x, clamp_scale);
+        v[9]  = chonk::kernels::clamped_relu2(b0.y, clamp_scale);
+        v[10] = chonk::kernels::clamped_relu2(b1.x, clamp_scale);
+        v[11] = chonk::kernels::clamped_relu2(b1.y, clamp_scale);
+        v[12] = chonk::kernels::clamped_relu2(b2.x, clamp_scale);
+        v[13] = chonk::kernels::clamped_relu2(b2.y, clamp_scale);
+        v[14] = chonk::kernels::clamped_relu2(b3.x, clamp_scale);
+        v[15] = chonk::kernels::clamped_relu2(b3.y, clamp_scale);
+    } else {
+        v[0]  = a0.x; v[1]  = a0.y; v[2]  = a1.x; v[3]  = a1.y;
+        v[4]  = a2.x; v[5]  = a2.y; v[6]  = a3.x; v[7]  = a3.y;
+        v[8]  = b0.x; v[9]  = b0.y; v[10] = b1.x; v[11] = b1.y;
+        v[12] = b2.x; v[13] = b2.y; v[14] = b3.x; v[15] = b3.y;
+    }
+
+    // Orthonormal 16-point WHT (H_16 / 4): 4 butterfly stages purely in registers
+    nvfp4_wht16_bfly(v[0],  v[1]);  nvfp4_wht16_bfly(v[2],  v[3]);
+    nvfp4_wht16_bfly(v[4],  v[5]);  nvfp4_wht16_bfly(v[6],  v[7]);
+    nvfp4_wht16_bfly(v[8],  v[9]);  nvfp4_wht16_bfly(v[10], v[11]);
+    nvfp4_wht16_bfly(v[12], v[13]); nvfp4_wht16_bfly(v[14], v[15]);
+
+    nvfp4_wht16_bfly(v[0],  v[2]);  nvfp4_wht16_bfly(v[1],  v[3]);
+    nvfp4_wht16_bfly(v[4],  v[6]);  nvfp4_wht16_bfly(v[5],  v[7]);
+    nvfp4_wht16_bfly(v[8],  v[10]); nvfp4_wht16_bfly(v[9],  v[11]);
+    nvfp4_wht16_bfly(v[12], v[14]); nvfp4_wht16_bfly(v[13], v[15]);
+
+    nvfp4_wht16_bfly(v[0],  v[4]);  nvfp4_wht16_bfly(v[1],  v[5]);
+    nvfp4_wht16_bfly(v[2],  v[6]);  nvfp4_wht16_bfly(v[3],  v[7]);
+    nvfp4_wht16_bfly(v[8],  v[12]); nvfp4_wht16_bfly(v[9],  v[13]);
+    nvfp4_wht16_bfly(v[10], v[14]); nvfp4_wht16_bfly(v[11], v[15]);
+
+    nvfp4_wht16_bfly(v[0],  v[8]);  nvfp4_wht16_bfly(v[1],  v[9]);
+    nvfp4_wht16_bfly(v[2],  v[10]); nvfp4_wht16_bfly(v[3],  v[11]);
+    nvfp4_wht16_bfly(v[4],  v[12]); nvfp4_wht16_bfly(v[5],  v[13]);
+    nvfp4_wht16_bfly(v[6],  v[14]); nvfp4_wht16_bfly(v[7],  v[15]);
+
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        v[i] *= 0.25f;
+    }
+
+    nvfp4_pack_f32x16_block(
+        v, scale_mult, enc_scale, row, k_blk, k_blocks_padded, data_blk, dst_e2m1, dst_scales);
+}
+
+inline void launch_fused_wht16_to_nvfp4(
+    const __nv_bfloat16* src_bf16,
+    uint8_t* dst_e2m1,
+    __nv_fp8_e4m3* dst_scales,
+    float* d_global_scale,
+    int rows,
+    int K,
+    cudaStream_t stream,
+    float fixed_amax = 256.0f,
+    int rows_pad = -1,
+    uint32_t* d_amax_u32 = nullptr) {
+
+    const int eff_pad = (rows_pad >= rows) ? rows_pad : rows;
+    if (d_amax_u32 != nullptr) {
+        cudaMemsetAsync(d_amax_u32, 0, sizeof(uint32_t), stream);
+        const size_t valid_blks = static_cast<size_t>(rows) * static_cast<size_t>(K >> 4);
+        const size_t ctas_amax = (valid_blks + 255ULL) / 256ULL;
+        const int grid_amax = static_cast<int>(ctas_amax < 192ULL ? ctas_amax : 192ULL);
+        nvfp4_wht16_bf16_amax_kernel<<<grid_amax > 0 ? grid_amax : 1, 256, 0, stream>>>(
+            src_bf16, rows, K, d_amax_u32);
+    }
+    const size_t total_blks = nvfp4_pad128(eff_pad) * nvfp4_pad4(K >> 4);
+    const int grid_pack     = static_cast<int>((total_blks + 255ULL) / 256ULL);
+    fused_wht16_to_nvfp4_kernel<false><<<grid_pack > 0 ? grid_pack : 1, 256, 0, stream>>>(
+        src_bf16, dst_e2m1, dst_scales, d_global_scale, rows, eff_pad, K, 0.0f, fixed_amax, d_amax_u32);
+}
+
+inline void launch_fused_clamped_relu2_wht16_to_nvfp4(
+    const __nv_bfloat16* src_bf16,
+    uint8_t* dst_e2m1,
+    __nv_fp8_e4m3* dst_scales,
+    float* d_global_scale,
+    int rows,
+    int K,
+    float clamp_scale,
+    cudaStream_t stream,
+    int rows_pad = -1) {
+
+    const int eff_pad = (rows_pad >= rows) ? rows_pad : rows;
+    const size_t total_blks = nvfp4_pad128(eff_pad) * nvfp4_pad4(K >> 4);
+    const int grid_pack     = static_cast<int>((total_blks + 255ULL) / 256ULL);
+    fused_wht16_to_nvfp4_kernel<true><<<grid_pack > 0 ? grid_pack : 1, 256, 0, stream>>>(
+        src_bf16, dst_e2m1, dst_scales, d_global_scale, rows, eff_pad, K, clamp_scale, 0.0f);
+}
+
 // Bent-WHT-64 Rotated BF16 -> NVFP4 (for rotated-domain Q3_NL-g64 / Q2_NL-g64 weights!)
 // 1 warp (32 lanes) = 1 64-element WHT group = 4 consecutive 16-element NVFP4 blocks
 // (8 lanes per NVFP4 block -> 3 XOR shuffles for block peak, 32-byte coalesced E2M1 store).
@@ -1256,6 +1501,29 @@ public:
             X_bf16, d_x_e2m1_, d_x_scales_, d_amax_x_, d_scale_x_, M, K, stream);
     }
 
+    // V9 Fused WHT16 -> NVFP4 with exact dynamic post-WHT16 amax (preserves full E4M3 dynamic range, +4% LCB!)
+    void pack_x_wht16_fused(
+        const __nv_bfloat16* X_bf16, int M_valid, int M_pad, int K, cudaStream_t stream,
+        float fixed_amax = 256.0f) {
+        const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
+        ensure_x_cap(eff_pad, K);
+        launch_fused_wht16_to_nvfp4(
+            X_bf16, d_x_e2m1_, d_x_scales_, d_scale_x_, M_valid, K, stream, fixed_amax, eff_pad, d_amax_x_);
+    }
+
+    // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 (analytical 4*S^2 bound, zero amax pass!)
+    void pack_x_clamped_relu2_wht16_fused(
+        const __nv_bfloat16* raw_mid_bf16, int M_valid, int M_pad, int K,
+        float clamp_scale, cudaStream_t stream) {
+        const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
+        ensure_x_cap(eff_pad, K);
+        launch_fused_clamped_relu2_wht16_to_nvfp4(
+            raw_mid_bf16, d_x_e2m1_, d_x_scales_, d_scale_x_, M_valid, K, clamp_scale, stream, eff_pad);
+    }
+
+    void set_autotune_enabled(bool enabled) { autotune_enabled_ = enabled; }
+    bool autotune_enabled() const { return autotune_enabled_; }
+
     // ------------------------------------------------------------------------
     // Pre-Pack Weight APIs -> `Nvfp4PackedWeight` (Zero Prefill Weight Overhead!)
     // If `out` pointers are null, automatically allocates a single 256B-aligned slab
@@ -1376,6 +1644,9 @@ public:
     // Core Native NVFP4 `cublasLtMatmul` Execution (Zero Per-Call Allocation!)
     //   Row-major Y_bf16[M, N] = X_nvfp4[M, K] @ W_nvfp4[N, K]^T
     //   Device-mode alpha = (*d_scale_w) * (*d_scale_x), beta = 0.0f
+    //   V9: Autotunes heurs[0..min(7, ret-1)] on first encounter (outside graph capture)
+    //       AND automatically splits N=18432, K=3072 into 2x9216 (M<=4096) or 3x6144 (M>4096)
+    //       to eliminate the T=7680/8192 84 TF/s cublasLt heuristic cliff (~300 TF/s)!
     // ------------------------------------------------------------------------
     cublasStatus_t matmul_nvfp4_to_bf16(
         const uint8_t* W_e2m1, const __nv_fp8_e4m3* W_scales, const float* d_scale_w,
@@ -1389,38 +1660,70 @@ public:
             return CUBLAS_STATUS_INVALID_VALUE;
         }
 
-        const void* sa = static_cast<const void*>(W_scales);
-        const void* sb = static_cast<const void*>(X_scales);
-        CachedPlan* plan = get_or_create_plan(M, N, K, sa, sb);
-        if (!plan || !plan->valid) return CUBLAS_STATUS_NOT_SUPPORTED;
-
-        if (plan->bound_scale_a != sa) {
-            cublasStatus_t st = cublasLtMatmulDescSetAttribute(
-                plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof(sa));
-            if (st != CUBLAS_STATUS_SUCCESS) return st;
-            plan->bound_scale_a = sa;
-        }
-        if (plan->bound_scale_b != sb) {
-            cublasStatus_t st = cublasLtMatmulDescSetAttribute(
-                plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof(sb));
-            if (st != CUBLAS_STATUS_SUCCESS) return st;
-            plan->bound_scale_b = sb;
-        }
-
-        // Compute combined device-side alpha = S_W * S_X asynchronously on stream
+        // Compute combined device-side alpha = S_W * S_X asynchronously on stream once
         nvfp4_mul_scales_kernel<<<1, 1, 0, stream>>>(d_scale_w, d_scale_x, d_alpha_);
 
-        return cublasLtMatmul(
-            handle_, plan->op_desc,
-            d_alpha_,
-            W_e2m1, plan->a_desc,
-            X_e2m1, plan->b_desc,
-            d_beta_,
-            Y_bf16, plan->c_desc,
-            Y_bf16, plan->c_desc,
-            &plan->algo,
-            d_workspace_, workspace_bytes_,
-            stream);
+        // V9 N-split fast path for GDP QKVZ [N=18432, K=3072]:
+        //   M <= 4096 -> 2 x 9216 (~303.5 TF/s)
+        //   M >  4096 -> 3 x 6144 (~298.9 TF/s)
+        // Both 9216 (72*128) and 6144 (48*128) are exact multiples of 128, so both
+        // W_e2m1 and 128x4 swizzled W_scales slice cleanly with zero repack!
+        if (N == 18432 && K == 3072) {
+            const int num_splits = (M <= 4096) ? 2 : 3;
+            const int N_sub      = N / num_splits;
+            const size_t w_stride_bytes = static_cast<size_t>(N_sub) * (static_cast<size_t>(K) >> 1);
+            const size_t s_stride_bytes = static_cast<size_t>(N_sub) * nvfp4_pad4(K >> 4);
+            for (int s = 0; s < num_splits; ++s) {
+                cublasStatus_t st = run_single_matmul_strided(
+                    W_e2m1 + static_cast<size_t>(s) * w_stride_bytes,
+                    W_scales + static_cast<size_t>(s) * s_stride_bytes,
+                    X_e2m1, X_scales,
+                    Y_bf16 + static_cast<size_t>(s) * N_sub,
+                    M, N_sub, K, N, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
+
+        return run_single_matmul_strided(
+            W_e2m1, W_scales, X_e2m1, X_scales, Y_bf16, M, N, K, N, stream);
+    }
+
+    // V9 Single-Pass Fused WHT16-NVFP4 GEMM (ZERO intermediate d_x_wht_bf16_, ZERO amax pass!)
+    cublasStatus_t gemm_nvfp4_wht16_fused_to_bf16(
+        const Nvfp4PackedWeight& W,
+        const __nv_bfloat16* X_bf16,
+        __nv_bfloat16* Y_bf16,
+        int M_valid,
+        int M_pad,
+        cudaStream_t stream,
+        bool reuse_x = false,
+        float fixed_amax = 256.0f) {
+        const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
+        if (!can_run(eff_pad, W.N, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (!reuse_x) pack_x_wht16_fused(X_bf16, M_valid, eff_pad, W.K, stream, fixed_amax);
+        return matmul_nvfp4_to_bf16(
+            W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+            d_x_e2m1_, d_x_scales_, d_scale_x_,
+            Y_bf16, eff_pad, W.N, W.K, stream);
+    }
+
+    // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 GEMM for Shared Expert / Dense W2!
+    cublasStatus_t gemm_nvfp4_clamped_relu2_wht16_fused_to_bf16(
+        const Nvfp4PackedWeight& W,
+        const __nv_bfloat16* raw_mid_bf16,
+        __nv_bfloat16* Y_bf16,
+        int M_valid,
+        int M_pad,
+        float clamp_scale,
+        cudaStream_t stream) {
+        const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
+        if (!can_run(eff_pad, W.N, W.K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+        pack_x_clamped_relu2_wht16_fused(raw_mid_bf16, M_valid, eff_pad, W.K, clamp_scale, stream);
+        return matmul_nvfp4_to_bf16(
+            W.w_e2m1, reinterpret_cast<const __nv_fp8_e4m3*>(W.s_ue4m3), W.d_global_scale,
+            d_x_e2m1_, d_x_scales_, d_scale_x_,
+            Y_bf16, eff_pad, W.N, W.K, stream);
     }
 
     cublasStatus_t matmul_internal_to_bf16(
@@ -1561,14 +1864,17 @@ public:
 
 private:
     struct ShapeKey {
-        int M, N, K;
-        bool operator==(const ShapeKey& o) const { return M == o.M && N == o.N && K == o.K; }
+        int M, N, K, ldc;
+        bool operator==(const ShapeKey& o) const {
+            return M == o.M && N == o.N && K == o.K && ldc == o.ldc;
+        }
     };
     struct ShapeKeyHash {
         size_t operator()(const ShapeKey& k) const {
             uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(k.M)) * 1000003ULL) ^
                          (static_cast<uint64_t>(static_cast<uint32_t>(k.N)) * 1000033ULL) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(k.K)) * 1000037ULL);
+                         (static_cast<uint64_t>(static_cast<uint32_t>(k.K)) * 1000037ULL) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(k.ldc)) * 1000039ULL);
             return static_cast<size_t>(h ^ (h >> 33));
         }
     };
@@ -1581,6 +1887,7 @@ private:
         const void*            bound_scale_a = nullptr;
         const void*            bound_scale_b = nullptr;
         bool                   valid         = false;
+        bool                   tuned         = false;
     };
 
     bool ensure_packed_out(int N, int K, Nvfp4PackedWeight& out) const {
@@ -1680,14 +1987,68 @@ private:
             W_mag, W_sgn, S_q, dst_e2m1, dst_scales, d_amax_w_, d_global_scale, N, K);
     }
 
-    CachedPlan* get_or_create_plan(int M, int N, int K, const void* init_sa, const void* init_sb) {
-        ShapeKey key{M, N, K};
+    cublasStatus_t run_single_matmul_strided(
+        const uint8_t* W_e2m1, const __nv_fp8_e4m3* W_scales,
+        const uint8_t* X_e2m1, const __nv_fp8_e4m3* X_scales,
+        __nv_bfloat16* Y_bf16,
+        int M, int N, int K, int ldc,
+        cudaStream_t stream) {
+
+        const void* sa = static_cast<const void*>(W_scales);
+        const void* sb = static_cast<const void*>(X_scales);
+        CachedPlan* plan = get_or_create_plan(
+            M, N, K, ldc, sa, sb, W_e2m1, X_e2m1, Y_bf16, stream);
+        if (!plan || !plan->valid) return CUBLAS_STATUS_NOT_SUPPORTED;
+
+        if (plan->bound_scale_a != sa) {
+            cublasStatus_t st = cublasLtMatmulDescSetAttribute(
+                plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof(sa));
+            if (st != CUBLAS_STATUS_SUCCESS) return st;
+            plan->bound_scale_a = sa;
+        }
+        if (plan->bound_scale_b != sb) {
+            cublasStatus_t st = cublasLtMatmulDescSetAttribute(
+                plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof(sb));
+            if (st != CUBLAS_STATUS_SUCCESS) return st;
+            plan->bound_scale_b = sb;
+        }
+
+        return cublasLtMatmul(
+            handle_, plan->op_desc,
+            d_alpha_,
+            W_e2m1, plan->a_desc,
+            X_e2m1, plan->b_desc,
+            d_beta_,
+            Y_bf16, plan->c_desc,
+            Y_bf16, plan->c_desc,
+            &plan->algo,
+            d_workspace_, workspace_bytes_,
+            stream);
+    }
+
+    CachedPlan* get_or_create_plan(
+        int M, int N, int K, int ldc,
+        const void* init_sa, const void* init_sb,
+        const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
+        cudaStream_t stream) {
+
+        ShapeKey key{M, N, K, ldc};
         auto it = plan_cache_.find(key);
-        if (it != plan_cache_.end()) return &it->second;
+        if (it != plan_cache_.end()) {
+            // If cached inside graph capture earlier (untuned), autotune on first non-captured call!
+            if (it->second.valid && !it->second.tuned && autotune_enabled_) {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                    cap_st == cudaStreamCaptureStatusNone) {
+                    autotune_plan(it->second, init_sa, init_sb, W_e2m1, X_e2m1, Y_bf16, stream);
+                }
+            }
+            return &it->second;
+        }
 
         CachedPlan plan{};
-        // Row-major Y[M, N] = X[M, K] @ W[N, K]^T
-        // <=> Col-major D[N, M] = op(A)[N, K] @ op(B)[K, M]
+        // Row-major Y[M, N] (stride ldc) = X[M, K] @ W[N, K]^T
+        // <=> Col-major D[N, M] (ld = ldc) = op(A)[N, K] @ op(B)[K, M]
         //     with A = W[K, N] (OP_T), B = X[K, M] (OP_N), C/D = Y[N, M]
         cublasStatus_t st = cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
         if (st != CUBLAS_STATUS_SUCCESS) {
@@ -1721,7 +2082,7 @@ private:
         if (st == CUBLAS_STATUS_SUCCESS)
             st = cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_4F_E2M1, K, M, K);
         if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF,    N, M, N);
+            st = cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF,    N, M, ldc);
 
         if (st == CUBLAS_STATUS_SUCCESS) {
             cublasLtMatmulPreference_t pref = nullptr;
@@ -1745,12 +2106,111 @@ private:
                             break;
                         }
                     }
+                    // Autotune across heurs[0..min(7, returned-1)] outside CUDA graph capture!
+                    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                    if (plan.valid && autotune_enabled_ && returned > 1 &&
+                        W_e2m1 != nullptr && X_e2m1 != nullptr && Y_bf16 != nullptr &&
+                        cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                        cap_st == cudaStreamCaptureStatusNone) {
+                        select_fastest_heuristic(
+                            plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
+                    } else if (plan.valid && (!autotune_enabled_ || returned <= 1)) {
+                        plan.tuned = true;
+                    }
                 }
             }
         }
 
         auto res = plan_cache_.emplace(key, plan);
         return &res.first->second;
+    }
+
+    void autotune_plan(
+        CachedPlan& plan,
+        const void* sa, const void* sb,
+        const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
+        cudaStream_t stream) {
+        if (!plan.valid || !W_e2m1 || !X_e2m1 || !Y_bf16) return;
+        if (plan.bound_scale_a != sa) {
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof(sa));
+            plan.bound_scale_a = sa;
+        }
+        if (plan.bound_scale_b != sb) {
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof(sb));
+            plan.bound_scale_b = sb;
+        }
+        cublasLtMatmulPreference_t pref = nullptr;
+        if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            &workspace_bytes_, sizeof(workspace_bytes_));
+        cublasLtMatmulHeuristicResult_t heurs[8]{};
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            handle_, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+            pref, 8, heurs, &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs == CUBLAS_STATUS_SUCCESS && returned > 1) {
+            select_fastest_heuristic(plan, heurs, returned, W_e2m1, X_e2m1, Y_bf16, stream);
+        } else {
+            plan.tuned = true;
+        }
+    }
+
+    void select_fastest_heuristic(
+        CachedPlan& plan,
+        const cublasLtMatmulHeuristicResult_t* heurs,
+        int returned,
+        const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
+        cudaStream_t stream) {
+
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            plan.tuned = true;
+            return;
+        }
+
+        const int limit = (returned < 8) ? returned : 8;
+        float best_ms = 1e30f;
+        int best_idx = -1;
+        for (int i = 0; i < limit; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            if (heurs[i].workspaceSize > workspace_bytes_) continue;
+            // 1 warmup + 2 timed launches (safe because beta == 0.0f!)
+            cublasStatus_t st = cublasLtMatmul(
+                handle_, plan.op_desc, d_alpha_,
+                W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev0, stream);
+            for (int r = 0; r < 2; ++r) {
+                st = cublasLtMatmul(
+                    handle_, plan.op_desc, d_alpha_,
+                    W_e2m1, plan.a_desc, X_e2m1, plan.b_desc, d_beta_,
+                    Y_bf16, plan.c_desc, Y_bf16, plan.c_desc,
+                    &heurs[i].algo, d_workspace_, workspace_bytes_, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) break;
+            }
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(ev1, stream);
+            if (cudaEventSynchronize(ev1) != cudaSuccess) continue;
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            if (ms > 0.0f && ms < best_ms) {
+                best_ms = ms;
+                best_idx = i;
+            }
+        }
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+
+        if (best_idx >= 0) {
+            plan.algo = heurs[best_idx].algo;
+        }
+        plan.tuned = true;
     }
 
     cublasLtHandle_t handle_          = nullptr;
@@ -1772,6 +2232,7 @@ private:
     size_t           x_data_cap_      = 0;
     size_t           x_scale_cap_     = 0;
     bool             initialized_     = false;
+    bool             autotune_enabled_= true;
     std::unordered_map<ShapeKey, CachedPlan, ShapeKeyHash> plan_cache_;
 };
 

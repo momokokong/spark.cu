@@ -139,13 +139,17 @@ public:
     PixtralVisionEncoder(PixtralVisionEncoder&&) noexcept;
     PixtralVisionEncoder& operator=(PixtralVisionEncoder&&) noexcept;
 
-    // Load all 276 BF16 vision tensors from an opened SafetensorsLoader onto GPU.
+    // Load all 276 vision tensors from an opened SafetensorsLoader onto GPU.
     // Calls loader.advise_dontneed_tensor() after each upload to avoid unified-memory bloat.
+    // When `fp8_weights == true`, quantizes the 30-layer ViT linear projections (wq, wk, wv,
+    // wo, w1, w2, w3) on-load from BF16 to FP8-E4M3 (saving ~1.52 GiB VRAM) and runs native
+    // cuBLASLt FP8 Tensor Core GEMMs during encode_preprocessed().
     bool load(const SafetensorsLoader& loader,
               const std::string& params_json_path,
-              std::string* err = nullptr);
+              std::string* err = nullptr,
+              bool fp8_weights = false);
 
-    // Release all GPU weight/scratch buffers and cuBLAS handle.
+    // Release all GPU weight/scratch buffers and cuBLAS/cuBLASLt handles.
     void unload();
 
     // Decode raw PNG/JPEG/BMP/GIF bytes, preprocess, and encode on GPU -> out.d_embeds [n_tokens, 3072] BF16.
@@ -169,6 +173,7 @@ public:
                              std::string* err = nullptr);
 
     bool is_loaded() const;
+    bool is_fp8() const;
     size_t vram_bytes() const;
     const VisionConfig& config() const;
 

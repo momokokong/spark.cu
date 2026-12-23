@@ -4,15 +4,17 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace chonk {
 
 // Output draft proposed by the Online Suffix Automaton (sa_spec / SuffixDecoding).
+// V9: Raised to 32 tokens (SAM-32) for long repetitive/code/tool-schema bursts!
 struct SamDraft {
-    int len = 0;            // number of valid continuation tokens in `tokens[0 .. len-1]`
-    int match_len = 0;      // longest suffix match length that produced this draft
-    int32_t tokens[12] = {}; // proposed continuation token IDs
+    int len = 0;             // number of valid continuation tokens in `tokens[0 .. len-1]`
+    int match_len = 0;       // longest suffix match length that produced this draft
+    int32_t tokens[32] = {}; // proposed continuation token IDs
 };
 
 // Online O(1)-amortized Suffix Automaton (SAM) over int32_t Tekken token IDs.
@@ -30,7 +32,7 @@ struct SamDraft {
 class SuffixAutomaton {
 public:
     static constexpr int32_t kDefaultMaxTokens = 65536;
-    static constexpr int32_t kMaxDraftTokens   = 12;
+    static constexpr int32_t kMaxDraftTokens   = 32;
 
     struct Cursor {
         int32_t state = 0;
@@ -119,17 +121,24 @@ public:
         extend_internal(sep);
     }
 
-    // Adaptive draft length rule (SuffixDecoding / sa_spec):
+    // V9 Adaptive draft length rule (SAM-32 SuffixDecoding / sa_spec):
+    //   match_len == 1..2   -> up to match_len
     //   match_len == 3      -> up to 3 tokens
-    //   match_len == 4..5   -> up to 5 tokens
-    //   match_len >= 6      -> up to max_draft (typically 6..8)
+    //   match_len == 4..5   -> up to 6 tokens
+    //   match_len == 6..9   -> up to 10 tokens
+    //   match_len == 10..15 -> up to 16 tokens
+    //   match_len == 16..23 -> up to 24 tokens
+    //   match_len >= 24     -> up to 31 tokens
     static int adaptive_draft_len(int match_len, int max_draft) {
         int clamped_max = std::clamp(max_draft, 0, kMaxDraftTokens);
         if (clamped_max <= 0 || match_len <= 0) return 0;
-        if (match_len <= 2) return std::min(clamped_max, match_len);
-        if (match_len == 3) return std::min(clamped_max, 3);
-        if (match_len <= 5) return std::min(clamped_max, 5);
-        return clamped_max;
+        if (match_len <= 2)  return std::min(clamped_max, match_len);
+        if (match_len == 3)  return std::min(clamped_max, 3);
+        if (match_len <= 5)  return std::min(clamped_max, 6);
+        if (match_len <= 9)  return std::min(clamped_max, 10);
+        if (match_len <= 15) return std::min(clamped_max, 16);
+        if (match_len <= 23) return std::min(clamped_max, 24);
+        return std::min(clamped_max, 31);
     }
 
     // Propose up to `min(max_draft, adaptive_draft_len(match_len))` continuation tokens
@@ -615,6 +624,13 @@ public:
 
     void attach_global(const SuffixAutomaton* global_sam) {
         global_sam_ = global_sam;
+        mutable_global_sam_ = nullptr;
+        global_cursor_ = SuffixAutomaton::Cursor{};
+    }
+
+    void attach_global(SuffixAutomaton* global_sam) {
+        global_sam_ = global_sam;
+        mutable_global_sam_ = global_sam;
         global_cursor_ = SuffixAutomaton::Cursor{};
     }
 
@@ -627,6 +643,32 @@ public:
 
     static void feed_global(SuffixAutomaton& global_sam, const std::vector<int32_t>& tokens) {
         feed_global(global_sam, tokens.data(), static_cast<int>(tokens.size()));
+    }
+
+    // V9 Wave-B convenience API: feed cross-request tokens into attached mutable global SAM
+    // (or lazily-created owned global SAM if none is attached).
+    void add_global_tokens(const int32_t* tokens, int n) {
+        if (!tokens || n <= 0) return;
+        if (!mutable_global_sam_) {
+            if (!owned_global_sam_) {
+                owned_global_sam_ = std::make_unique<SuffixAutomaton>(SuffixAutomaton::kDefaultMaxTokens);
+            }
+            mutable_global_sam_ = owned_global_sam_.get();
+            global_sam_ = mutable_global_sam_;
+        }
+        feed_global(*mutable_global_sam_, tokens, n);
+    }
+
+    void add_global_tokens(const std::vector<int32_t>& tokens) {
+        add_global_tokens(tokens.data(), static_cast<int>(tokens.size()));
+    }
+
+    static void add_global_tokens(SuffixAutomaton& global_sam, const int32_t* tokens, int n) {
+        feed_global(global_sam, tokens, n);
+    }
+
+    static void add_global_tokens(SuffixAutomaton& global_sam, const std::vector<int32_t>& tokens) {
+        feed_global(global_sam, tokens);
     }
 
     void reset() {
@@ -662,7 +704,7 @@ public:
 
     // Propose draft from whichever SAM (per-slot or global) yields the longer valid match
     // (per-slot wins on tie for maximum in-context accuracy).
-    SamDraft propose(int max_draft = 8, int min_match_len = 3) const {
+    SamDraft propose(int max_draft = 31, int min_match_len = 3) const {
         SamDraft best = slot_sam_.propose(max_draft, min_match_len);
         if (global_sam_) {
             SamDraft g = global_sam_->propose_from_cursor(global_cursor_, max_draft, min_match_len);
@@ -673,12 +715,50 @@ public:
         return best;
     }
 
+    // V9 Wave-B clean query API:
+    //   1) query(max_draft, min_match_len): query current tip (alias for propose).
+    //   2) query(tail_tokens, tail_len, max_draft, min_match_len): non-mutating cursor query
+    //      across both slot_sam_ and global_sam_ (ideal for speculative lookahead / rollback!).
+    SamDraft query(int max_draft = 31, int min_match_len = 3) const {
+        return propose(max_draft, min_match_len);
+    }
+
+    SamDraft query(const int32_t* tail_tokens, int tail_len,
+                   int max_draft = 31, int min_match_len = 3) const {
+        if (!tail_tokens || tail_len <= 0) return propose(max_draft, min_match_len);
+        const int start = (tail_len > 64) ? (tail_len - 64) : 0;
+        SuffixAutomaton::Cursor sc{};
+        for (int i = start; i < tail_len; ++i) {
+            slot_sam_.advance_cursor(sc, tail_tokens[i]);
+        }
+        SamDraft best = slot_sam_.propose_from_cursor(sc, max_draft, min_match_len);
+        if (global_sam_) {
+            SuffixAutomaton::Cursor gc{};
+            for (int i = start; i < tail_len; ++i) {
+                global_sam_->advance_cursor(gc, tail_tokens[i]);
+            }
+            SamDraft g = global_sam_->propose_from_cursor(gc, max_draft, min_match_len);
+            if (g.len > 0 && (best.len == 0 || g.match_len > best.match_len)) {
+                return g;
+            }
+        }
+        return best;
+    }
+
+    SamDraft query(const std::vector<int32_t>& tail_tokens,
+                   int max_draft = 31, int min_match_len = 3) const {
+        return query(tail_tokens.data(), static_cast<int>(tail_tokens.size()), max_draft, min_match_len);
+    }
+
     const SuffixAutomaton& slot_sam() const { return slot_sam_; }
     SuffixAutomaton& slot_sam() { return slot_sam_; }
+    const SuffixAutomaton* global_sam() const { return global_sam_; }
 
 private:
     SuffixAutomaton slot_sam_;
     const SuffixAutomaton* global_sam_ = nullptr;
+    SuffixAutomaton* mutable_global_sam_ = nullptr;
+    std::unique_ptr<SuffixAutomaton> owned_global_sam_;
     SuffixAutomaton::Cursor global_cursor_;
 };
 

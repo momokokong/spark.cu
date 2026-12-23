@@ -2,11 +2,18 @@
 #include "json_min.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace chonk {
 
@@ -669,80 +676,350 @@ inline bool is_prefix_ok(uint32_t cp, uint8_t c) {
     return cp != '\r' && cp != '\n' && !is_cat_L(c) && !is_cat_N(c);
 }
 
-struct DecodedChar {
-    uint32_t cp;
-    uint32_t byte_off;
-    uint8_t  cat;
-};
-
-// Decode UTF-8 string into codepoint + byte-offset array (invalid bytes -> U+FFFD, cat OTHER).
-void decode_utf8_stream(std::string_view s, std::vector<DecodedChar>& out) {
-    out.clear();
-    out.reserve(s.size());
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
-    const size_t n = s.size();
-    size_t i = 0;
-    while (i < n) {
-        uint8_t b0 = p[i];
-        uint32_t cp = 0;
-        size_t adv = 1;
-        if (b0 < 0x80u) {
-            cp = b0;
-            adv = 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && (p[i + 1] & 0xC0u) == 0x80u) {
-            cp = ((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
-            if (cp < 0x80u) { cp = 0xFFFDu; adv = 1; } else { adv = 2; }
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n
-                   && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u) {
-            cp = ((b0 & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { cp = 0xFFFDu; adv = 1; }
-            else { adv = 3; }
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n
-                   && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u
-                   && (p[i + 3] & 0xC0u) == 0x80u) {
-            cp = ((b0 & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12)
-               | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) { cp = 0xFFFDu; adv = 1; }
-            else { adv = 4; }
-        } else {
-            cp = 0xFFFDu;
-            adv = 1;
-        }
-        out.push_back(DecodedChar{cp, static_cast<uint32_t>(i), unicode_cat(cp)});
-        i += adv;
+// Decode one UTF-8 codepoint at byte offset `pos` (exact overlong & surrogate validation).
+inline size_t decode_utf8_cp_cat(const char* s, size_t n, size_t pos, uint32_t& cp, uint8_t& cat) noexcept {
+    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+    if (b0 < 0x80u) {
+        cp = b0;
+        cat = kAsciiCat[b0];
+        return 1u;
     }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
+    size_t adv = 1u;
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < n && (p[pos + 1u] & 0xC0u) == 0x80u) {
+        cp = ((b0 & 0x1Fu) << 6) | (p[pos + 1u] & 0x3Fu);
+        if (cp < 0x80u) { cp = 0xFFFDu; adv = 1u; } else { adv = 2u; }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < n &&
+               (p[pos + 1u] & 0xC0u) == 0x80u && (p[pos + 2u] & 0xC0u) == 0x80u) {
+        cp = ((b0 & 0x0Fu) << 12) | ((p[pos + 1u] & 0x3Fu) << 6) | (p[pos + 2u] & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { cp = 0xFFFDu; adv = 1u; }
+        else { adv = 3u; }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < n &&
+               (p[pos + 1u] & 0xC0u) == 0x80u && (p[pos + 2u] & 0xC0u) == 0x80u &&
+               (p[pos + 3u] & 0xC0u) == 0x80u) {
+        cp = ((b0 & 0x07u) << 18) | ((p[pos + 1u] & 0x3Fu) << 12) |
+             ((p[pos + 2u] & 0x3Fu) << 6) | (p[pos + 3u] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) { cp = 0xFFFDu; adv = 1u; }
+        else { adv = 4u; }
+    } else {
+        cp = 0xFFFDu;
+        adv = 1u;
+    }
+    cat = unicode_cat(cp);
+    return adv;
 }
 
-// Match U* D+ starting at `start` with exact regex greedy backtracking.
-// Returns end index (> start) on match, or 0 on failure.
-size_t match_U_star_D_plus(const std::vector<DecodedChar>& ch, size_t start) {
-    const size_t n = ch.size();
-    if (start >= n) return 0;
+// Match U* D+ starting at byte offset `start` with exact regex greedy backtracking.
+inline size_t match_U_star_D_plus_utf8(const char* s, size_t n, size_t start) noexcept {
+    if (start >= n) return 0u;
     size_t p = start;
-    while (p < n && is_cat_U(ch[p].cat)) ++p;
-    size_t p2 = p;
-    while (p2 < n && is_cat_D(ch[p2].cat)) ++p2;
-    if (p2 > p) {
-        return p2;
+    size_t last_d_end = 0u;
+    while (p < n) {
+        uint32_t cp = 0u; uint8_t cat = 0u;
+        const size_t adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+        if (!is_cat_U(cat)) break;
+        if (is_cat_D(cat)) last_d_end = p + adv;
+        p += adv;
     }
-    // Backtrack through U* looking for rightmost element that is also in D (LOTHER or MARK).
-    for (size_t q = p; q > start; --q) {
-        if (is_cat_D(ch[q - 1].cat)) {
-            return q;
-        }
+    const size_t d_start = p;
+    while (p < n) {
+        uint32_t cp = 0u; uint8_t cat = 0u;
+        const size_t adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+        if (!is_cat_D(cat)) break;
+        p += adv;
     }
-    return 0;
+    if (p > d_start) return p;
+    if (last_d_end > start) return last_d_end;
+    return 0u;
 }
 
-// Match U+ D* starting at `start`. Returns end index (> start) on match, or 0 on failure.
-size_t match_U_plus_D_star(const std::vector<DecodedChar>& ch, size_t start) {
-    const size_t n = ch.size();
-    if (start >= n || !is_cat_U(ch[start].cat)) return 0;
-    size_t p = start + 1;
-    while (p < n && is_cat_U(ch[p].cat)) ++p;
-    while (p < n && is_cat_D(ch[p].cat)) ++p;
+// Match U+ D* starting at byte offset `start`.
+inline size_t match_U_plus_D_star_utf8(const char* s, size_t n, size_t start) noexcept {
+    if (start >= n) return 0u;
+    uint32_t cp = 0u; uint8_t cat = 0u;
+    size_t adv = decode_utf8_cp_cat(s, n, start, cp, cat);
+    if (!is_cat_U(cat)) return 0u;
+    size_t p = start + adv;
+    while (p < n) {
+        adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+        if (!is_cat_U(cat)) break;
+        p += adv;
+    }
+    while (p < n) {
+        adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+        if (!is_cat_D(cat)) break;
+        p += adv;
+    }
     return p;
 }
+
+// Zero-allocation streaming Tekken v15 (n4-v6) pre-tokenizer step.
+inline size_t next_pretoken_v15(const char* s, size_t n, size_t pos) noexcept {
+    if (pos >= n) return n;
+
+    uint32_t cp0 = 0u;
+    uint8_t c0 = 0u;
+    const size_t len0 = decode_utf8_cp_cat(s, n, pos, cp0, c0);
+    const bool pref_ok = is_prefix_ok(cp0, c0);
+
+    // Branch 1: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    if (pref_ok && pos + len0 < n) {
+        const size_t e = match_U_star_D_plus_utf8(s, n, pos + len0);
+        if (e > 0u) return e;
+    }
+    {
+        const size_t e = match_U_star_D_plus_utf8(s, n, pos);
+        if (e > 0u) return e;
+    }
+
+    // Branch 2: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    if (pref_ok && pos + len0 < n) {
+        const size_t e = match_U_plus_D_star_utf8(s, n, pos + len0);
+        if (e > 0u) return e;
+    }
+    {
+        const size_t e = match_U_plus_D_star_utf8(s, n, pos);
+        if (e > 0u) return e;
+    }
+
+    // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+    if (is_cat_N(c0)) {
+        size_t ends[3] = {pos + len0, pos + len0, pos + len0};
+        size_t p = pos + len0;
+        size_t run_len = 1u;
+        while (p < n) {
+            uint32_t cp = 0u; uint8_t cat = 0u;
+            const size_t adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+            if (!is_cat_N(cat)) break;
+            p += adv;
+            if (run_len < 3u) ends[run_len] = p;
+            ++run_len;
+        }
+        const size_t rem = run_len % 3u;
+        const size_t take = (rem == 0u) ? 3u : rem;
+        return ends[take - 1u];
+    }
+
+    // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        size_t p = pos;
+        bool ok = false;
+        if (cp0 == ' ' && pos + 1u < n) {
+            uint32_t cp1 = 0u; uint8_t c1 = 0u;
+            const size_t len1 = decode_utf8_cp_cat(s, n, pos + 1u, cp1, c1);
+            if (is_cat_punct(c1)) {
+                p = pos + 1u + len1;
+                ok = true;
+            }
+        } else if (is_cat_punct(c0)) {
+            p = pos + len0;
+            ok = true;
+        }
+        if (ok) {
+            while (p < n) {
+                uint32_t cp = 0u; uint8_t cat = 0u;
+                const size_t adv = decode_utf8_cp_cat(s, n, p, cp, cat);
+                if (!is_cat_punct(cat)) break;
+                p += adv;
+            }
+            while (p < n && (s[p] == '\r' || s[p] == '\n' || s[p] == '/')) ++p;
+            return p;
+        }
+    }
+
+    // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (is_cat_WS(c0)) {
+        size_t ws_end = pos + len0;
+        size_t last_nl_end = (cp0 == '\r' || cp0 == '\n') ? ws_end : 0u;
+        size_t prev_ws_start = pos;
+        while (ws_end < n) {
+            uint32_t cp = 0u; uint8_t cat = 0u;
+            const size_t adv = decode_utf8_cp_cat(s, n, ws_end, cp, cat);
+            if (!is_cat_WS(cat)) break;
+            prev_ws_start = ws_end;
+            ws_end += adv;
+            if (cp == '\r' || cp == '\n') last_nl_end = ws_end;
+        }
+        if (last_nl_end > pos) return last_nl_end;
+        if (ws_end == n) return ws_end;
+        if (prev_ws_start > pos) return prev_ws_start;
+        return ws_end;
+    }
+
+    return pos + len0;
+}
+
+// ===========================================================================
+// Thread-Safe Per-Thread L2-Resident BPE Piece Memoization & Parallel Pool
+// ===========================================================================
+
+std::atomic<uint64_t> g_tekken_cache_gen{1ull};
+
+// 128 bytes/slot (2 cache lines) x 4096 slots = 512 KiB per thread (zero contention!).
+struct alignas(64) TekkenBpeCacheEntry {
+    uint64_t gen_id  = 0ull;
+    uint64_t hash64  = 0ull;
+    uint8_t  key_len = 0u;
+    uint8_t  n_toks  = 0u;
+    char     key[46] = {};
+    int32_t  toks[16] = {};
+};
+
+struct TekkenBpeCache {
+    static constexpr size_t kNumSlots = 4096u;
+    static constexpr size_t kMask     = kNumSlots - 1u;
+    static constexpr size_t kMaxKey   = 46u;
+    static constexpr size_t kMaxToks  = 16u;
+    std::array<TekkenBpeCacheEntry, kNumSlots> slots{};
+};
+
+inline TekkenBpeCache& tls_tekken_bpe_cache() {
+    thread_local std::unique_ptr<TekkenBpeCache> cache;
+    if (!cache) cache = std::make_unique<TekkenBpeCache>();
+    return *cache;
+}
+
+// Proven regex-invariant split point for Tekken v15 (n4-v6):
+// When s[pos - 1] == '\n' and s[pos] is ASCII graphic non-slash ([0x21..0x7E] \ {'/'}),
+// no pre-tokenizer branch starting before `pos` can cross `pos`, and '\n' cannot serve
+// as an optional prefix for branches 1 or 2. Guarantees 100% bit-exact parallel cuts!
+inline bool is_proven_nl_split_v15(const char* s, size_t pos) noexcept {
+    if (s[pos - 1u] != '\n') return false;
+    const unsigned char c = static_cast<unsigned char>(s[pos]);
+    return c >= 0x21u && c <= 0x7Eu && c != '/';
+}
+
+inline bool tekken_parallel_bpe_enabled() noexcept {
+    const char* env = std::getenv("CHONK_PARALLEL_BPE");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0);
+}
+
+class TekkenBpeThreadPool {
+public:
+    static TekkenBpeThreadPool& instance() {
+        static TekkenBpeThreadPool pool;
+        return pool;
+    }
+
+    uint32_t num_lanes() const noexcept { return num_lanes_; }
+
+    void run_parallel(uint32_t n_tasks, const std::function<void(uint32_t)>& fn) {
+        if (n_tasks <= 1u || num_lanes_ <= 1u) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        // Non-blocking fallback when another concurrent request owns the pool.
+        if (busy_.exchange(true, std::memory_order_acquire)) {
+            for (uint32_t i = 0u; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        ensure_workers_started();
+
+        const uint32_t active_workers = std::min<uint32_t>(n_tasks - 1u, static_cast<uint32_t>(workers_.size()));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_ = &fn;
+            n_tasks_ = n_tasks;
+            remaining_.store(active_workers, std::memory_order_relaxed);
+            ++epoch_;
+        }
+        cv_.notify_all();
+
+        // Caller runs lane 0 (plus any overflow lanes).
+        fn(0u);
+        for (uint32_t t = active_workers + 1u; t < n_tasks; ++t) {
+            fn(t);
+        }
+
+        // Short spin before sleep for sub-50us wakeup on Grace GB10.
+        int spin = 0;
+        while (remaining_.load(std::memory_order_acquire) != 0u) {
+            if (++spin < 2000) {
+                std::this_thread::yield();
+            } else {
+                std::unique_lock<std::mutex> lk(done_mu_);
+                done_cv_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0u; });
+                break;
+            }
+        }
+
+        task_fn_ = nullptr;
+        busy_.store(false, std::memory_order_release);
+    }
+
+private:
+    TekkenBpeThreadPool() {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        num_lanes_ = std::min<uint32_t>(8u, std::max<uint32_t>(1u, hw));
+    }
+
+    ~TekkenBpeThreadPool() {
+        if (started_.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++epoch_;
+            }
+            cv_.notify_all();
+            for (std::thread& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+        }
+    }
+
+    void ensure_workers_started() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(init_mu_);
+        if (started_.load(std::memory_order_relaxed)) return;
+        const uint32_t n_workers = (num_lanes_ > 1u) ? (num_lanes_ - 1u) : 0u;
+        workers_.reserve(n_workers);
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            const uint32_t lane = w + 1u;
+            workers_.emplace_back([this, lane]() { worker_loop(lane); });
+        }
+        started_.store(true, std::memory_order_release);
+    }
+
+    void worker_loop(uint32_t lane) {
+        uint64_t seen_epoch = 0ull;
+        for (;;) {
+            const std::function<void(uint32_t)>* fn = nullptr;
+            uint32_t n_tasks = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                fn = task_fn_;
+                n_tasks = n_tasks_;
+            }
+            if (fn && lane < n_tasks) {
+                (*fn)(lane);
+                if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    std::lock_guard<std::mutex> dlk(done_mu_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    uint32_t                             num_lanes_ = 1u;
+    std::atomic<bool>                    busy_{false};
+    std::atomic<bool>                    started_{false};
+    std::mutex                           init_mu_;
+    std::mutex                           mu_;
+    std::condition_variable              cv_;
+    std::mutex                           done_mu_;
+    std::condition_variable              done_cv_;
+    std::atomic<uint32_t>                remaining_{0u};
+    uint64_t                             epoch_     = 0ull;
+    bool                                 stop_      = false;
+    const std::function<void(uint32_t)>* task_fn_   = nullptr;
+    uint32_t                             n_tasks_   = 0u;
+    std::vector<std::thread>             workers_;
+};
 
 // ---------------------------------------------------------------------------
 // Fast Base64 Decoder & Minimal Streaming JSON Helpers for 32 MB tekken.json
@@ -1636,127 +1913,46 @@ std::string ToolCallStreamParser::format_anthropic_tool_args_delta(
 
 void TekkenTokenizer::pretokenize_v15(
     std::string_view text, const std::function<void(std::string_view)>& emit) {
-    if (text.empty()) return;
-
-    std::vector<DecodedChar> ch;
-    decode_utf8_stream(text, ch);
-    const size_t n = ch.size();
-    const size_t total_bytes = text.size();
-
-    auto byte_end_of = [&](size_t idx) -> size_t {
-        return (idx < n) ? static_cast<size_t>(ch[idx].byte_off) : total_bytes;
-    };
-
-    size_t pos = 0;
+    const char* s = text.data();
+    const size_t n = text.size();
+    size_t pos = 0u;
     while (pos < n) {
-        const uint32_t cp0 = ch[pos].cp;
-        const uint8_t  c0  = ch[pos].cat;
-        size_t next_pos = 0;
-
-        // Branch 1: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-        if (is_prefix_ok(cp0, c0)) {
-            next_pos = match_U_star_D_plus(ch, pos + 1);
-        }
-        if (next_pos == 0) {
-            next_pos = match_U_star_D_plus(ch, pos);
-        }
-
-        // Branch 2: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-        if (next_pos == 0) {
-            if (is_prefix_ok(cp0, c0)) {
-                next_pos = match_U_plus_D_star(ch, pos + 1);
-            }
-            if (next_pos == 0) {
-                next_pos = match_U_plus_D_star(ch, pos);
-            }
-        }
-
-        // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
-        if (next_pos == 0 && is_cat_N(c0)) {
-            size_t run_end = pos + 1;
-            while (run_end < n && is_cat_N(ch[run_end].cat)) ++run_end;
-            size_t run_len = run_end - pos;
-            size_t rem = run_len % 3;
-            size_t take = (rem == 0) ? 3 : rem;
-            next_pos = pos + take;
-        }
-
-        // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-        if (next_pos == 0) {
-            size_t p = pos;
-            bool ok = false;
-            if (cp0 == ' ' && pos + 1 < n && is_cat_punct(ch[pos + 1].cat)) {
-                p = pos + 2;
-                ok = true;
-            } else if (is_cat_punct(c0)) {
-                p = pos + 1;
-                ok = true;
-            }
-            if (ok) {
-                while (p < n && is_cat_punct(ch[p].cat)) ++p;
-                while (p < n && (ch[p].cp == '\r' || ch[p].cp == '\n' || ch[p].cp == '/')) ++p;
-                next_pos = p;
-            }
-        }
-
-        // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
-        if (next_pos == 0 && is_cat_WS(c0)) {
-            size_t ws_end = pos + 1;
-            while (ws_end < n && is_cat_WS(ch[ws_end].cat)) ++ws_end;
-
-            // Branch 6: \s*[\r\n]+ -> find rightmost \r or \n in [pos, ws_end)
-            size_t last_nl = std::string::npos;
-            for (size_t q = ws_end; q > pos; --q) {
-                uint32_t cq = ch[q - 1].cp;
-                if (cq == '\r' || cq == '\n') {
-                    last_nl = q;
-                    break;
-                }
-            }
-            if (last_nl != std::string::npos) {
-                next_pos = last_nl;
-            } else if (ws_end == n) {
-                // Branch 7 at EOF: \s+(?!\S)
-                next_pos = ws_end;
-            } else if (ws_end > pos + 1) {
-                // Branch 7 before \S: consume all but last whitespace char
-                next_pos = ws_end - 1;
-            } else {
-                // Branch 8: single whitespace before \S
-                next_pos = ws_end;
-            }
-        }
-
-        // Defensive fallback (should be unreachable since every codepoint is L, N, punct, or WS)
-        if (next_pos <= pos) {
-            next_pos = pos + 1;
-        }
-
-        size_t b_start = ch[pos].byte_off;
-        size_t b_end = byte_end_of(next_pos);
-        emit(text.substr(b_start, b_end - b_start));
-        pos = next_pos;
+        size_t end = next_pretoken_v15(s, n, pos);
+        if (end <= pos) end = pos + 1u;
+        emit(text.substr(pos, end - pos));
+        pos = end;
     }
 }
 
 // ---------------------------------------------------------------------------
-// TekkenTokenizer: Hash Table, Loading & BPE Encoding
+// TekkenTokenizer: Hash Table, Loading & Parallel Memoized BPE Encoding
 // ---------------------------------------------------------------------------
 
-uint64_t TekkenTokenizer::hash_bytes(const char* p, size_t len) {
-    // FNV-1a 64-bit mixed with splitmix finalizer
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint8_t>(p[i]);
-        h *= 1099511628211ULL;
+uint64_t TekkenTokenizer::hash_bytes(const char* p, size_t len) noexcept {
+    // 8-byte-at-a-time mixer with splitmix finalizer
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(len);
+    size_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w = 0ull;
+        std::memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 0x9e3779b185ebca87ULL;
+        h ^= h >> 33;
+        i += 8u;
     }
-    h ^= h >> 33;
+    if (i < len) {
+        uint64_t tail = 0ull;
+        std::memcpy(&tail, p + i, len - i);
+        h ^= tail;
+        h *= 0x9e3779b185ebca87ULL;
+        h ^= h >> 33;
+    }
     h *= 0xFF51AFD7ED558CCDULL;
     h ^= h >> 33;
     return h ? h : 1ULL;
 }
 
-int32_t TekkenTokenizer::lookup_rank(const char* p, size_t len) const {
+int32_t TekkenTokenizer::lookup_rank(const char* p, size_t len) const noexcept {
     uint64_t h = hash_bytes(p, len);
     size_t idx = static_cast<size_t>(h) & bpe_mask_;
     const char* arena = byte_arena_.data();
@@ -1771,6 +1967,7 @@ int32_t TekkenTokenizer::lookup_rank(const char* p, size_t len) const {
 }
 
 void TekkenTokenizer::build_hash_table() {
+    cache_gen_id_ = g_tekken_cache_gen.fetch_add(1ull, std::memory_order_relaxed);
     const int32_t num_bpe = vocab_size_ - num_special_tokens_;
     size_t cap = 1;
     while (cap < static_cast<size_t>(num_bpe) * 2) cap <<= 1;
@@ -2046,76 +2243,92 @@ void TekkenTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32
         out.push_back(whole_rank + num_special_tokens_);
         return;
     }
+    if (n == 1u) {
+        out.push_back(static_cast<uint8_t>(piece[0]) + num_special_tokens_);
+        return;
+    }
 
-    // Standard tiktoken byte_pair_merge:
-    // parts[i] = (start_offset, merge_rank_with_next_part)
+    // Standard tiktoken/Tekken byte_pair_merge with zero-alloc stack storage for pieces <= 128 B.
     static constexpr int32_t kInfRank = std::numeric_limits<int32_t>::max();
+    static constexpr size_t kStackMax = 128u;
     const char* p = piece.data();
 
-    // Small stack-friendly vector of (offset, pair_rank). Sentinel at index `n`.
-    struct Part {
-        uint32_t start;
-        int32_t  rank;
-    };
-    std::vector<Part> parts;
-    parts.resize(n + 1);
+    uint32_t stack_parts[kStackMax + 1u];
+    int32_t  stack_ranks[kStackMax];
+    std::vector<uint32_t> heap_parts;
+    std::vector<int32_t>  heap_ranks;
+
+    uint32_t* parts = stack_parts;
+    int32_t*  ranks = stack_ranks;
+    if (n > kStackMax) {
+        heap_parts.resize(n + 1u);
+        heap_ranks.resize(n);
+        parts = heap_parts.data();
+        ranks = heap_ranks.data();
+    }
 
     int32_t min_rank = kInfRank;
-    size_t min_idx = 0;
-
-    for (size_t i = 0; i < n; ++i) {
-        parts[i].start = static_cast<uint32_t>(i);
-        if (i + 1 < n) {
-            int32_t r = lookup_rank(p + i, 2);
-            parts[i].rank = (r >= 0) ? r : kInfRank;
-            if (parts[i].rank < min_rank) {
-                min_rank = parts[i].rank;
+    size_t min_idx = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        parts[i] = static_cast<uint32_t>(i);
+        if (i + 1u < n) {
+            const int32_t r = lookup_rank(p + i, 2u);
+            ranks[i] = (r >= 0) ? r : kInfRank;
+            if (ranks[i] < min_rank) {
+                min_rank = ranks[i];
                 min_idx = i;
             }
         } else {
-            parts[i].rank = kInfRank;
+            ranks[i] = kInfRank;
         }
     }
-    parts[n] = Part{static_cast<uint32_t>(n), kInfRank};
+    parts[n] = static_cast<uint32_t>(n);
 
+    size_t m = n; // current number of parts (parts has m + 1 entries)
     auto get_pair_rank = [&](size_t i) -> int32_t {
-        if (i + 2 >= parts.size()) return kInfRank;
-        uint32_t s = parts[i].start;
-        uint32_t e = parts[i + 2].start;
-        int32_t r = lookup_rank(p + s, e - s);
+        if (i + 1u >= m) return kInfRank;
+        const uint32_t s = parts[i];
+        const uint32_t e = parts[i + 2u];
+        const int32_t r = lookup_rank(p + s, e - s);
         return (r >= 0) ? r : kInfRank;
     };
 
     while (min_rank != kInfRank) {
-        size_t i = min_idx;
-        // Merge part i and part i+1 by erasing parts[i+1]
-        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(i + 1));
-        if (i > 0) {
-            parts[i - 1].rank = get_pair_rank(i - 1);
+        const size_t i = min_idx;
+        const size_t parts_tail = m - (i + 1u);
+        std::memmove(parts + i + 1u, parts + i + 2u, parts_tail * sizeof(uint32_t));
+        if (i + 2u < m) {
+            const size_t ranks_tail = (m - 1u) - (i + 1u);
+            std::memmove(ranks + i, ranks + i + 1u, ranks_tail * sizeof(int32_t));
         }
-        parts[i].rank = get_pair_rank(i);
+        --m;
+
+        if (i > 0u) {
+            ranks[i - 1u] = get_pair_rank(i - 1u);
+        }
+        if (i + 1u < m) {
+            ranks[i] = get_pair_rank(i);
+        }
 
         // Find next minimum rank (leftmost tie-break)
         min_rank = kInfRank;
-        min_idx = 0;
-        const size_t limit = parts.size() - 1;
-        for (size_t k = 0; k < limit; ++k) {
-            if (parts[k].rank < min_rank) {
-                min_rank = parts[k].rank;
+        min_idx = 0u;
+        const size_t limit = (m > 0u) ? (m - 1u) : 0u;
+        for (size_t k = 0u; k < limit; ++k) {
+            if (ranks[k] < min_rank) {
+                min_rank = ranks[k];
                 min_idx = k;
             }
         }
     }
 
-    const size_t num_parts = parts.size() - 1;
-    for (size_t i = 0; i < num_parts; ++i) {
-        uint32_t s = parts[i].start;
-        uint32_t e = parts[i + 1].start;
-        int32_t r = lookup_rank(p + s, e - s);
+    for (size_t i = 0u; i < m; ++i) {
+        const uint32_t s = parts[i];
+        const uint32_t e = parts[i + 1u];
+        const int32_t r = lookup_rank(p + s, e - s);
         if (r >= 0) {
             out.push_back(r + num_special_tokens_);
         } else {
-            // Byte fallback (guaranteed present at ranks 0..255)
             for (uint32_t b = s; b < e; ++b) {
                 out.push_back(static_cast<uint8_t>(p[b]) + num_special_tokens_);
             }
@@ -2123,11 +2336,174 @@ void TekkenTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32
     }
 }
 
-void TekkenTokenizer::encode_into(std::string_view text, std::vector<int32_t>& out) const {
-    if (!loaded_ || text.empty()) return;
-    pretokenize_v15(text, [&](std::string_view piece) {
+void TekkenTokenizer::bpe_encode_piece_cached(std::string_view piece, std::vector<int32_t>& out) const {
+    if (piece.empty()) return;
+    if (piece.size() > TekkenBpeCache::kMaxKey) {
         bpe_encode_piece(piece, out);
+        return;
+    }
+
+    TekkenBpeCache& cache = tls_tekken_bpe_cache();
+    const uint64_t h = hash_bytes(piece.data(), piece.size());
+    TekkenBpeCacheEntry& e = cache.slots[static_cast<size_t>(h & TekkenBpeCache::kMask)];
+    if (e.gen_id == cache_gen_id_ && e.hash64 == h &&
+        e.key_len == static_cast<uint8_t>(piece.size()) &&
+        std::memcmp(e.key, piece.data(), piece.size()) == 0) {
+        out.insert(out.end(), e.toks, e.toks + e.n_toks);
+        return;
+    }
+
+    const size_t before = out.size();
+    bpe_encode_piece(piece, out);
+    const size_t emitted = out.size() - before;
+    if (emitted > 0u && emitted <= TekkenBpeCache::kMaxToks) {
+        e.gen_id  = cache_gen_id_;
+        e.hash64  = h;
+        e.key_len = static_cast<uint8_t>(piece.size());
+        e.n_toks  = static_cast<uint8_t>(emitted);
+        std::memcpy(e.key, piece.data(), piece.size());
+        std::memcpy(e.toks, out.data() + before, emitted * sizeof(int32_t));
+    }
+}
+
+void TekkenTokenizer::encode_into_impl(std::string_view text,
+                                       bool allow_parallel,
+                                       bool use_cache,
+                                       std::vector<int32_t>& out) const {
+    if (!loaded_ || text.empty()) return;
+
+    const char* base = text.data();
+    const size_t len = text.size();
+
+    constexpr size_t kParallelMinBytes = 8192u;
+    auto& pool = TekkenBpeThreadPool::instance();
+    const uint32_t lanes = pool.num_lanes();
+
+    const bool do_parallel =
+        allow_parallel &&
+        lanes > 1u &&
+        len > kParallelMinBytes &&
+        tekken_parallel_bpe_enabled();
+
+    if (!do_parallel) {
+        size_t pos = 0u;
+        while (pos < len) {
+            size_t end = next_pretoken_v15(base, len, pos);
+            if (end <= pos) end = pos + 1u;
+            const std::string_view piece(base + pos, end - pos);
+            if (use_cache) bpe_encode_piece_cached(piece, out);
+            else           bpe_encode_piece(piece, out);
+            pos = end;
+        }
+        return;
+    }
+
+    // Path A: Find proven regex-invariant '\n' split boundaries so all threads run BOTH
+    // pre-tokenization and memoized BPE in parallel with zero intermediate piece vector!
+    const uint32_t want_chunks = std::min<uint32_t>(lanes, static_cast<uint32_t>(len / 2048u));
+    std::vector<size_t> cuts;
+    cuts.reserve(want_chunks + 1u);
+    cuts.push_back(0u);
+
+    if (want_chunks >= 2u) {
+        const size_t stride = len / want_chunks;
+        for (uint32_t c = 1u; c < want_chunks; ++c) {
+            const size_t target = static_cast<size_t>(c) * stride;
+            const size_t lo_lim = cuts.back() + 512u;
+            const size_t hi_lim = (len > 512u) ? (len - 512u) : 0u;
+            if (target <= lo_lim || target >= hi_lim) continue;
+
+            const size_t max_rad = std::min<size_t>(stride / 2u, 65536u);
+            size_t found = 0u;
+            for (size_t d = 0u; d <= max_rad; ++d) {
+                if (target + d < hi_lim && is_proven_nl_split_v15(base, target + d)) {
+                    found = target + d;
+                    break;
+                }
+                if (d > 0u && target >= d + lo_lim && is_proven_nl_split_v15(base, target - d)) {
+                    found = target - d;
+                    break;
+                }
+            }
+            if (found > cuts.back()) {
+                cuts.push_back(found);
+            }
+        }
+    }
+    cuts.push_back(len);
+
+    const uint32_t n_chunks = static_cast<uint32_t>(cuts.size() - 1u);
+    if (n_chunks >= 2u) {
+        std::vector<std::vector<int32_t>> chunk_outs(n_chunks);
+        pool.run_parallel(n_chunks, [&](uint32_t ci) {
+            const size_t beg  = cuts[ci];
+            const size_t clen = cuts[ci + 1u] - beg;
+            const char*  cptr = base + beg;
+            auto& dst = chunk_outs[ci];
+            dst.reserve(clen / 3u + 64u);
+            size_t pos = 0u;
+            while (pos < clen) {
+                size_t end = next_pretoken_v15(cptr, clen, pos);
+                if (end <= pos) end = pos + 1u;
+                const std::string_view piece(cptr + pos, end - pos);
+                if (use_cache) bpe_encode_piece_cached(piece, dst);
+                else           bpe_encode_piece(piece, dst);
+                pos = end;
+            }
+        });
+        size_t total_add = 0u;
+        for (const auto& v : chunk_outs) total_add += v.size();
+        out.reserve(out.size() + total_add);
+        for (const auto& v : chunk_outs) {
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        return;
+    }
+
+    // Path B: Single-line / no-newline large input (e.g., minified JSON or continuous CJK):
+    // exact linear pre-tokenization + parallel memoized BPE across piece ranges!
+    std::vector<std::string_view> pieces;
+    pieces.reserve(len / 4u + 64u);
+    {
+        size_t pos = 0u;
+        while (pos < len) {
+            size_t end = next_pretoken_v15(base, len, pos);
+            if (end <= pos) end = pos + 1u;
+            pieces.emplace_back(base + pos, end - pos);
+            pos = end;
+        }
+    }
+    const size_t n_pieces = pieces.size();
+    if (n_pieces < 512u) {
+        for (const std::string_view piece : pieces) {
+            if (use_cache) bpe_encode_piece_cached(piece, out);
+            else           bpe_encode_piece(piece, out);
+        }
+        return;
+    }
+
+    const uint32_t n_tasks = std::min<uint32_t>(lanes, static_cast<uint32_t>(n_pieces / 256u));
+    std::vector<std::vector<int32_t>> task_outs(n_tasks);
+    pool.run_parallel(n_tasks, [&](uint32_t ti) {
+        const size_t p_beg = (n_pieces * static_cast<size_t>(ti)) / static_cast<size_t>(n_tasks);
+        const size_t p_end = (n_pieces * static_cast<size_t>(ti + 1u)) / static_cast<size_t>(n_tasks);
+        auto& dst = task_outs[ti];
+        dst.reserve((p_end - p_beg) + 64u);
+        for (size_t pi = p_beg; pi < p_end; ++pi) {
+            if (use_cache) bpe_encode_piece_cached(pieces[pi], dst);
+            else           bpe_encode_piece(pieces[pi], dst);
+        }
     });
+    size_t total_add = 0u;
+    for (const auto& v : task_outs) total_add += v.size();
+    out.reserve(out.size() + total_add);
+    for (const auto& v : task_outs) {
+        out.insert(out.end(), v.begin(), v.end());
+    }
+}
+
+void TekkenTokenizer::encode_into(std::string_view text, std::vector<int32_t>& out) const {
+    encode_into_impl(text, /*allow_parallel=*/true, /*use_cache=*/true, out);
 }
 
 std::vector<int32_t> TekkenTokenizer::encode(
@@ -2135,7 +2511,17 @@ std::vector<int32_t> TekkenTokenizer::encode(
     std::vector<int32_t> out;
     out.reserve(text.size() / 3 + 4);
     if (add_bos) out.push_back(special_.bos);
-    encode_into(text, out);
+    encode_into_impl(text, /*allow_parallel=*/true, /*use_cache=*/true, out);
+    if (add_eos) out.push_back(special_.eos);
+    return out;
+}
+
+std::vector<int32_t> TekkenTokenizer::encode_single_thread(
+    std::string_view text, bool add_bos, bool add_eos) const {
+    std::vector<int32_t> out;
+    out.reserve(text.size() / 3 + 4);
+    if (add_bos) out.push_back(special_.bos);
+    encode_into_impl(text, /*allow_parallel=*/false, /*use_cache=*/false, out);
     if (add_eos) out.push_back(special_.eos);
     return out;
 }

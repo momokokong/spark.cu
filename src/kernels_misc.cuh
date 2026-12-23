@@ -1219,6 +1219,55 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
 }
 
 // ============================================================================
+// 4e. V9 Cross-Block Fused WideResidual Launchers (auto-selects optimal 384t/256t)
+//     Saves ~15 ms @ 4K and ~28 ms @ 8K across cross-block boundaries!
+// ============================================================================
+inline void launch_wide_residual_write_and_read_bf16(
+    __nv_bfloat16* streams,
+    const __nv_bfloat16* update,
+    const __nv_bfloat16* extra_update,
+    const __nv_bfloat16* write_logit,
+    const __nv_bfloat16* retention_logit,
+    float max_forget,
+    const __nv_bfloat16* read_logit,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* Y_out,
+    int D,
+    float eps,
+    int T,
+    cudaStream_t stream = nullptr) {
+    if (T <= 0 || D <= 0) return;
+    const int tpb = ((D & 7) == 0 && D <= 3072) ? 384 : 256;
+    wide_residual_write_and_read_rmsnorm_kernel<<<T, tpb, 0, stream>>>(
+        streams, update, extra_update, write_logit, retention_logit, max_forget,
+        read_logit, norm_w, Y_out, D, eps, T);
+}
+
+inline void launch_wide_residual_write_and_dual_read_bf16(
+    __nv_bfloat16* streams,
+    const __nv_bfloat16* update,
+    const __nv_bfloat16* extra_update,
+    const __nv_bfloat16* write_logit,
+    const __nv_bfloat16* retention_logit,
+    float max_forget,
+    const __nv_bfloat16* read_logit_a,
+    const __nv_bfloat16* norm_w_a,
+    __nv_bfloat16* Y_out_a,
+    const __nv_bfloat16* read_logit_b,
+    const __nv_bfloat16* norm_w_b,
+    __nv_bfloat16* Y_out_b,
+    int D,
+    float eps,
+    int T,
+    cudaStream_t stream = nullptr) {
+    if (T <= 0 || D <= 0) return;
+    const int tpb = ((D & 7) == 0 && D <= 3072) ? 384 : 256;
+    wide_residual_write_and_dual_read_rmsnorm_kernel<<<T, tpb, 0, stream>>>(
+        streams, update, extra_update, write_logit, retention_logit, max_forget,
+        read_logit_a, norm_w_a, Y_out_a, read_logit_b, norm_w_b, Y_out_b, D, eps, T);
+}
+
+// ============================================================================
 // 5. 3-Stream Wide Residual Write (in-place on streams, exact SPEC.md §5.1)
 //    beta_s  = 2.0 * sigmoid(f32(write_logit[s]))
 //    gamma_s = 1.0 - max_forget * sigmoid(-f32(retention_logit[s]))
@@ -1799,6 +1848,97 @@ __global__ void draft_extract_mod256_pass2_kernel(
     cand_ids[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
 }
 
+// Batched M-row Mod-256 Top-2 Pass 1: Grid = dim3(32, M), Block = 256 threads (1 launch for all M rows!)
+__global__ void draft_extract_mod256_batch_pass1_kernel(
+    const float* __restrict__ draft_logits, // [M, stride_v]
+    float* __restrict__ tmp_v1,             // [M, 32, 256]
+    int32_t* __restrict__ tmp_i1,           // [M, 32, 256]
+    float* __restrict__ tmp_v2,             // [M, 32, 256]
+    int32_t* __restrict__ tmp_i2,           // [M, 32, 256]
+    int V,
+    int stride_v) {
+
+    const int cta = blockIdx.x;  // 0..31
+    const int m   = blockIdx.y;  // 0..M-1
+    const int tid = threadIdx.x; // 0..255
+    const int stride = 32 * 256; // 8192
+    const float* row = draft_logits + static_cast<size_t>(m) * stride_v;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int i = cta * 256 + tid; i < V; i += stride) {
+        const float v = row[i];
+        if (v > b1) { b2 = b1; i2 = i1; b1 = v; i1 = i; }
+        else if (v > b2) { b2 = v; i2 = i; }
+    }
+    const size_t out_idx = static_cast<size_t>(m) * 8192 + cta * 256 + tid;
+    tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
+    tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+}
+
+// Batched M-row Mod-256 Top-2 Pass 2: Grid = dim3(1, M), Block = 256 threads.
+// When K_OUT == 512: emits all 512 Mod-256 Top-2 candidates directly (for T > 0 stochastic).
+// When K_OUT < 512 (e.g., 128 for greedy argmax): exact 512-element SMEM bitonic sort -> Top-K_OUT!
+template <int K_OUT = 512>
+__global__ void draft_extract_mod256_batch_pass2_kernel(
+    const float* __restrict__ tmp_v1,   // [M, 32, 256]
+    const int32_t* __restrict__ tmp_i1, // [M, 32, 256]
+    const float* __restrict__ tmp_v2,   // [M, 32, 256]
+    const int32_t* __restrict__ tmp_i2, // [M, 32, 256]
+    int32_t* __restrict__ cand_ids,     // [M, K_OUT]
+    const int32_t* __restrict__ row_to_vocab = nullptr) {
+
+    static_assert(K_OUT > 0 && K_OUT <= 512, "K_OUT must be in 1..512");
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base_in = static_cast<size_t>(m) * 8192;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int cta = 0; cta < 32; ++cta) {
+        const size_t idx = base_in + cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+
+    int32_t* out_m = cand_ids + static_cast<size_t>(m) * K_OUT;
+    if constexpr (K_OUT == 512) {
+        out_m[2 * tid]     = (row_to_vocab != nullptr) ? row_to_vocab[i1] : i1;
+        out_m[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
+    } else {
+        __shared__ float sv[512];
+        __shared__ int32_t si[512];
+        sv[2 * tid]     = b1;
+        si[2 * tid]     = i1;
+        sv[2 * tid + 1] = b2;
+        si[2 * tid + 1] = i2;
+        __syncthreads();
+
+        // Exact 512-element descending bitonic sort across 256 threads (~2.5 us in SMEM!)
+        for (int k = 2; k <= 512; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+                const int hi = lo | j;
+                const bool desc = ((lo & k) == 0);
+                const float vlo = sv[lo], vhi = sv[hi];
+                if (desc ? (vlo < vhi) : (vlo > vhi)) {
+                    sv[lo] = vhi; sv[hi] = vlo;
+                    const int32_t t_id = si[lo]; si[lo] = si[hi]; si[hi] = t_id;
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < K_OUT) {
+            const int32_t id = si[tid];
+            out_m[tid] = (row_to_vocab != nullptr) ? row_to_vocab[id] : id;
+        }
+    }
+}
+
 __global__ void rescore_candidates_bf16_kernel(
     const __nv_bfloat16* __restrict__ W, // [V, 3072] BF16
     const __nv_bfloat16* __restrict__ h, // [3072] BF16
@@ -1898,6 +2038,236 @@ __global__ void rescore_candidates_fp8_kernel(
         if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
         if (out_scores != nullptr) out_scores[c_idx] = acc;
     }
+}
+
+// Batched M-row FP8 (E4M3 + UE8M0 block-32) candidate rescore kernel (replaces M sequential launches with 1 launch!)
+// Launched with dim3((num_cands + 3) / 4, M), 128 threads (4 warps/CTA = 4 candidates/CTA).
+// Cooperatively caches prescaled h[3072] in SMEM (0 bank conflicts) and uses native FP8->FP16x2 __hfma2!
+__global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel(
+    const uint8_t* __restrict__ W,                  // [V, 3072] FP8 E4M3
+    const uint8_t* __restrict__ S,                  // [V, 96] UE8M0
+    const __nv_bfloat16* __restrict__ h_rows,       // [M, 3072] BF16
+    const int32_t* __restrict__ cand_ids_all,       // [M, num_cands]
+    uint64_t* __restrict__ packed_best_all,         // [M] pre-zeroed (nullable)
+    int M,
+    int V,
+    int num_cands,
+    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+
+    const int m = blockIdx.y;
+    if (m >= M || num_cands <= 0) return;
+
+    const __nv_bfloat16* h  = h_rows + static_cast<size_t>(m) * 3072;
+    const int32_t* cand_ids = cand_ids_all + static_cast<size_t>(m) * num_cands;
+    uint64_t* packed_best   = (packed_best_all != nullptr) ? (packed_best_all + m) : nullptr;
+    float* out_scores       = (out_scores_all != nullptr) ? (out_scores_all + static_cast<size_t>(m) * num_cands) : nullptr;
+
+    const int lane        = threadIdx.x & 31;
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int num_warps   = blockDim.x >> 5;
+
+    // Padded stride 40 halfs (80 B = 5 uint4s) -> 0 bank conflicts on 128-bit LDS!
+    // Exact power-of-2 1/32 prescale prevents FP16 overflow even for large hidden norms (448*20/32*32 < 9000 << 65504).
+    __shared__ alignas(16) __half s_xh[96][40];
+    for (int blk = warp_in_cta; blk < 96; blk += num_warps) {
+        const float v = __bfloat162float(__ldg(h + blk * 32 + lane));
+        s_xh[blk][lane] = __float2half_rn(v * 0.03125f);
+    }
+    __syncthreads();
+
+    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (c_idx >= num_cands) return;
+    const int row = cand_ids[c_idx];
+    if (row < 0 || row >= V) {
+        if (lane == 0 && out_scores != nullptr) out_scores[c_idx] = -INFINITY;
+        return;
+    }
+
+    const uint4* w_row   = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * 3072);
+    const uint8_t* s_row = S + static_cast<size_t>(row) * 96;
+    float acc = 0.0f;
+    for (int blk = lane; blk < 96; blk += 32) {
+        const uint4 lo = ld_nc_u4(w_row + 2 * blk);
+        const uint4 hi = ld_nc_u4(w_row + 2 * blk + 1);
+        const float scale32 = ue8m0_to_f32(__ldg(s_row + blk)) * 32.0f; // undo 1/32 prescale
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        const uint4* x8_blk = reinterpret_cast<const uint4*>(s_xh[blk]);
+        __half2 bdot = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t wa = words[2 * g];
+            const uint32_t wb = words[2 * g + 1];
+            const uint32_t w0 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa & 0xFFFFu));
+            const uint32_t w1 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa >> 16));
+            const uint32_t w2 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb & 0xFFFFu));
+            const uint32_t w3 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb >> 16));
+            const uint4 xv = x8_blk[g];
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w0), *reinterpret_cast<const __half2*>(&xv.x), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w1), *reinterpret_cast<const __half2*>(&xv.y), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w2), *reinterpret_cast<const __half2*>(&xv.z), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w3), *reinterpret_cast<const __half2*>(&xv.w), bdot);
+        }
+        const float2 d2 = __half22float2(bdot);
+        acc = fmaf(d2.x + d2.y, scale32, acc);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
+    if (lane == 0) {
+        if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
+        if (out_scores != nullptr) out_scores[c_idx] = acc;
+    }
+}
+
+// ============================================================================
+// 9b. V9 Inline Think-Guard Bias-Aware Greedy K=64 Candidate Rescore
+//     Kills the `any_bias` CUDA-Graph recapture thrash completely!
+//     1) `launch_ensure_bias_tok_in_cands_k64`: forces `d_batch_bias_tok[b]` into
+//        slot `K-1` if `bias_tok >= 0` and not already present in `cand_ids[m, 0..K-1]`.
+//     2) `rescore_candidates_fp8_batch_kernel_v9`: adds `d_batch_bias_val[b]` inline
+//        when `row == d_batch_bias_tok[b]` before argmax / score writeout.
+// ============================================================================
+__global__ void __launch_bounds__(256) ensure_bias_tok_in_cands_k64_kernel(
+    int32_t* __restrict__ cand_ids_all,      // [M, num_cands]
+    const int32_t* __restrict__ d_bias_tok,  // [B] (-1 to skip)
+    int M,
+    int V,
+    int num_cands,
+    int V_per) {
+
+    const int m = blockIdx.x;
+    if (m >= M || num_cands <= 0 || d_bias_tok == nullptr) return;
+
+    const int b = (V_per > 1) ? (m / V_per) : m;
+    const int32_t bt = __ldg(d_bias_tok + b);
+    if (bt < 0 || bt >= V) return;
+
+    int32_t* row = cand_ids_all + static_cast<size_t>(m) * num_cands;
+    int found = 0;
+    for (int i = threadIdx.x; i < num_cands; i += blockDim.x) {
+        if (row[i] == bt) found = 1;
+    }
+    if (__syncthreads_or(found) == 0 && threadIdx.x == 0) {
+        row[num_cands - 1] = bt;
+    }
+}
+
+inline void launch_ensure_bias_tok_in_cands_k64(
+    int32_t* d_cand_ids_all,
+    const int32_t* d_batch_bias_tok,
+    int M,
+    int V,
+    int num_cands = 64,
+    int V_per = 1,
+    cudaStream_t stream = nullptr) {
+    if (M <= 0 || num_cands <= 0 || d_batch_bias_tok == nullptr) return;
+    const int tpb = (num_cands <= 64) ? 64 : ((num_cands <= 128) ? 128 : 256);
+    ensure_bias_tok_in_cands_k64_kernel<<<M, tpb, 0, stream>>>(
+        d_cand_ids_all, d_batch_bias_tok, M, V, num_cands, V_per);
+}
+
+__global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9(
+    const uint8_t* __restrict__ W,                  // [V, 3072] FP8 E4M3
+    const uint8_t* __restrict__ S,                  // [V, 96] UE8M0
+    const __nv_bfloat16* __restrict__ h_rows,       // [M, 3072] BF16
+    const int32_t* __restrict__ cand_ids_all,       // [M, num_cands]
+    uint64_t* __restrict__ packed_best_all,         // [M] pre-zeroed (nullable)
+    const int32_t* __restrict__ d_batch_bias_tok,   // [B] (-1 to skip, nullable)
+    const float* __restrict__ d_batch_bias_val,     // [B] (nullable)
+    int M,
+    int V,
+    int num_cands,
+    int V_per = 1,
+    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+
+    const int m = blockIdx.y;
+    if (m >= M || num_cands <= 0) return;
+
+    const __nv_bfloat16* h  = h_rows + static_cast<size_t>(m) * 3072;
+    const int32_t* cand_ids = cand_ids_all + static_cast<size_t>(m) * num_cands;
+    uint64_t* packed_best   = (packed_best_all != nullptr) ? (packed_best_all + m) : nullptr;
+    float* out_scores       = (out_scores_all != nullptr) ? (out_scores_all + static_cast<size_t>(m) * num_cands) : nullptr;
+
+    const int lane        = threadIdx.x & 31;
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int num_warps   = blockDim.x >> 5;
+
+    __shared__ alignas(16) __half s_xh[96][40];
+    for (int blk = warp_in_cta; blk < 96; blk += num_warps) {
+        const float v = __bfloat162float(__ldg(h + blk * 32 + lane));
+        s_xh[blk][lane] = __float2half_rn(v * 0.03125f);
+    }
+    __syncthreads();
+
+    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (c_idx >= num_cands) return;
+    const int row = cand_ids[c_idx];
+    if (row < 0 || row >= V) {
+        if (lane == 0 && out_scores != nullptr) out_scores[c_idx] = -INFINITY;
+        return;
+    }
+
+    const uint4* w_row   = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * 3072);
+    const uint8_t* s_row = S + static_cast<size_t>(row) * 96;
+    float acc = 0.0f;
+    for (int blk = lane; blk < 96; blk += 32) {
+        const uint4 lo = ld_nc_u4(w_row + 2 * blk);
+        const uint4 hi = ld_nc_u4(w_row + 2 * blk + 1);
+        const float scale32 = ue8m0_to_f32(__ldg(s_row + blk)) * 32.0f;
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        const uint4* x8_blk = reinterpret_cast<const uint4*>(s_xh[blk]);
+        __half2 bdot = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t wa = words[2 * g];
+            const uint32_t wb = words[2 * g + 1];
+            const uint32_t w0 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa & 0xFFFFu));
+            const uint32_t w1 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa >> 16));
+            const uint32_t w2 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb & 0xFFFFu));
+            const uint32_t w3 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb >> 16));
+            const uint4 xv = x8_blk[g];
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w0), *reinterpret_cast<const __half2*>(&xv.x), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w1), *reinterpret_cast<const __half2*>(&xv.y), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w2), *reinterpret_cast<const __half2*>(&xv.z), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w3), *reinterpret_cast<const __half2*>(&xv.w), bdot);
+        }
+        const float2 d2 = __half22float2(bdot);
+        acc = fmaf(d2.x + d2.y, scale32, acc);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
+    if (lane == 0) {
+        if (d_batch_bias_tok != nullptr && d_batch_bias_val != nullptr) {
+            const int b = (V_per > 1) ? (m / V_per) : m;
+            const int32_t bt = __ldg(d_batch_bias_tok + b);
+            if (bt >= 0 && row == bt) {
+                acc += __ldg(d_batch_bias_val + b);
+            }
+        }
+        if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
+        if (out_scores != nullptr) out_scores[c_idx] = acc;
+    }
+}
+
+inline void launch_rescore_candidates_fp8_batch_v9(
+    const uint8_t* W,
+    const uint8_t* S,
+    const __nv_bfloat16* h_rows,
+    const int32_t* cand_ids_all,
+    uint64_t* packed_best_all,
+    const int32_t* d_batch_bias_tok,
+    const float* d_batch_bias_val,
+    int M,
+    int V,
+    int num_cands = 64,
+    int V_per = 1,
+    float* out_scores_all = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (M <= 0 || num_cands <= 0) return;
+    dim3 grid((num_cands + 3) / 4, M);
+    rescore_candidates_fp8_batch_kernel_v9<<<grid, 128, 0, stream>>>(
+        W, S, h_rows, cand_ids_all, packed_best_all,
+        d_batch_bias_tok, d_batch_bias_val,
+        M, V, num_cands, V_per, out_scores_all);
 }
 
 __global__ void rescore_candidates_mxfp4_kernel(
@@ -2247,16 +2617,22 @@ __global__ void sample_extract_mod256_pass2_kernel(
 }
 
 // ============================================================================
-// 12. Zero-Sync On-GPU Stochastic Draft Sampler for True Leviathan Speculative Sampling!
-//     Samples d_i ~ p_draft(temp, min_p) on-device inside the 1-Graph Fused MTP round
-//     AND saves exact normalized q_i[0..511] so host verify uses min(1, p_target / q_draft)
-//     + residual normalize(max(0, p_target - q_draft)) -> 100.000% lossless, ~72% acc at t=1.0!
+// 12. V9 Zero-Sync On-GPU Stochastic Draft Sampler (Exact top_k -> min_p -> top_p
+//     + Optional Without-Replacement 2nd Candidate b0 for T > 0 Stochastic Trees!)
+//     - 256-thread SMEM descending bitonic sort over Top-512 candidates (~2.5 us)
+//     - Exact order: top_k -> min_p -> top_p nucleus cutoff + exact renormalization
+//     - Saves exact sorted candidate IDs + q(x) (+ optional q'(x) = norm(q \ {a0}))
 // ============================================================================
 struct DraftSampleParamsGpu {
-    uint64_t seed;
-    float inv_temp;
-    float min_p;
+    uint64_t seed         = 0ULL;
+    uint32_t step_counter = 0u;
+    float    inv_temp     = 1.0f;
+    float    min_p        = 0.0f;
+    float    top_p        = 1.0f;
+    int32_t  top_k        = 0;
+    float    _pad         = 0.0f;
 };
+static_assert(sizeof(DraftSampleParamsGpu) == 32, "DraftSampleParamsGpu must be 32 bytes");
 
 __device__ __forceinline__ float splitmix64_u01(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -2266,53 +2642,78 @@ __device__ __forceinline__ float splitmix64_u01(uint64_t x) {
     return static_cast<float>(x >> 40) * (1.0f / 16777216.0f); // uniform in [0, 1)
 }
 
-// Grid = 1 CTA, Block = 256 threads (~10 us!)
-__global__ void sample_draft_top512_kernel(
+// Grid = 1 CTA, Block = 256 threads (~7 us!)
+__global__ void __launch_bounds__(256) sample_draft_top512_kernel(
     const int32_t* __restrict__ cand_ids,          // [512]
     const float* __restrict__ cand_vals,           // [512] exact rescored logits
     const DraftSampleParamsGpu* __restrict__ d_sp, // [1] device-resident per-round params
-    int step_idx,                                  // 0, 1, 2, 3
-    int32_t* __restrict__ dst_tok,                 // [1] writes sampled draft token
-    int32_t* __restrict__ saved_ids,               // [512] saved candidate IDs for verify
-    float* __restrict__ saved_probs) {             // [512] saved exact normalized q(x)
+    int step_idx,                                  // 0, 1, 2, 3, ...
+    int32_t* __restrict__ dst_tok,                 // [1] writes sampled draft token a0
+    int32_t* __restrict__ saved_ids,               // [512] saved candidate IDs (sorted desc)
+    float* __restrict__ saved_probs,               // [512] saved exact normalized q(x)
+    int32_t* __restrict__ dst_tok_b0 = nullptr,    // [1] optional 2nd candidate b0 ~ norm(q \ {a0})
+    float* __restrict__ saved_probs_b0 = nullptr) {// [512] optional saved q'(x) = norm(q \ {a0})
 
-    const int tid = threadIdx.x; // 0..255
+    const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float s_val[512];
+    __shared__ float   s_val[512];
     __shared__ int32_t s_id[512];
-    __shared__ float s_warp[8];
-    __shared__ float s_max_l;
-    __shared__ float s_sum;
-
-    const float inv_t = d_sp->inv_temp;
-    const float min_p = d_sp->min_p;
+    __shared__ float   s_w[512];
+    __shared__ float   s_warp[8];
+    __shared__ float   s_sum;
+    __shared__ int     s_chosen_a;
+    __shared__ float   s_rem_mass;
 
     const int i0 = tid;
     const int i1 = tid + 256;
-    float v0 = cand_vals[i0], v1 = cand_vals[i1];
-    int32_t id0 = cand_ids[i0], id1 = cand_ids[i1];
-    s_val[i0] = v0; s_val[i1] = v1;
-    s_id[i0] = id0; s_id[i1] = id1;
-
-    // 1. Block max logit
-    float mx = fmaxf(v0, v1);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-    if (lane == 0) s_warp[warp] = mx;
+    const float raw0 = cand_vals[i0];
+    const float raw1 = cand_vals[i1];
+    s_val[i0] = isfinite(raw0) ? raw0 : -INFINITY;
+    s_val[i1] = isfinite(raw1) ? raw1 : -INFINITY;
+    s_id[i0]  = cand_ids[i0];
+    s_id[i1]  = cand_ids[i1];
     __syncthreads();
-    if (tid == 0) {
-        float gmx = s_warp[0];
-        for (int w = 1; w < 8; ++w) gmx = fmaxf(gmx, s_warp[w]);
-        s_max_l = gmx;
+
+    // 1. Exact 512-element descending SMEM bitonic sort across 256 threads (tie-break smaller ID wins!)
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int hi = lo | j;
+            const bool desc = ((lo & k) == 0);
+            const float vlo = s_val[lo], vhi = s_val[hi];
+            const int32_t id_lo = s_id[lo], id_hi = s_id[hi];
+            const bool swap_cond = desc
+                ? ((vlo < vhi) || (vlo == vhi && id_lo > id_hi))
+                : ((vlo > vhi) || (vlo == vhi && id_lo < id_hi));
+            if (swap_cond) {
+                s_val[lo] = vhi;   s_val[hi] = vlo;
+                s_id[lo]  = id_hi; s_id[hi]  = id_lo;
+            }
+            __syncthreads();
+        }
     }
-    __syncthreads();
 
-    // 2. Softmax numerator + sum
-    const float max_l = s_max_l;
-    float p0 = isfinite(v0) ? expf((v0 - max_l) * inv_t) : 0.0f;
-    float p1 = isfinite(v1) ? expf((v1 - max_l) * inv_t) : 0.0f;
+    const float    inv_t        = d_sp->inv_temp;
+    const float    min_p        = d_sp->min_p;
+    const float    top_p        = d_sp->top_p;
+    const int32_t  top_k        = d_sp->top_k;
+    const uint64_t seed         = d_sp->seed;
+    const uint32_t step_counter = d_sp->step_counter;
+
+    const int   eff_k = (top_k > 0 && top_k < 512) ? top_k : 512;
+    const float max_l = s_val[0];
+
+    // 2. Apply top_k -> softmax weights -> min_p (exact: max unnormalized weight is w[0] == 1.0!)
+    float p0 = (i0 < eff_k && isfinite(s_val[i0])) ? expf((s_val[i0] - max_l) * inv_t) : 0.0f;
+    float p1 = (i1 < eff_k && isfinite(s_val[i1])) ? expf((s_val[i1] - max_l) * inv_t) : 0.0f;
+    if (min_p > 0.0f && min_p < 1.0f) {
+        if (i0 > 0 && p0 < min_p) p0 = 0.0f;
+        if (p1 < min_p)           p1 = 0.0f;
+    }
+
+    // 3. First normalization after top_k + min_p
     float sm = p0 + p1;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);
@@ -2325,48 +2726,286 @@ __global__ void sample_draft_top512_kernel(
     }
     __syncthreads();
 
-    // 3. Optional min_p filter (Note: max prob before renorm is 1.0 / s_sum, so unnorm thresh = min_p!)
-    if (min_p > 0.0f && min_p < 1.0f) {
-        if (p0 < min_p) p0 = 0.0f;
-        if (p1 < min_p) p1 = 0.0f;
-        float sm2 = p0 + p1;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sm2 += __shfl_xor_sync(0xFFFFFFFFu, sm2, off);
-        if (lane == 0) s_warp[warp] = sm2;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = 0.0f;
-            for (int w = 0; w < 8; ++w) tot += s_warp[w];
-            s_sum = tot;
-        }
-        __syncthreads();
-    }
-
-    const float inv_sum = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
-    p0 *= inv_sum;
-    p1 *= inv_sum;
-    s_val[i0] = p0;
-    s_val[i1] = p1;
-    saved_ids[i0] = id0;
-    saved_ids[i1] = id1;
-    saved_probs[i0] = p0;
-    saved_probs[i1] = p1;
+    const float inv_sum1 = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    p0 *= inv_sum1;
+    p1 *= inv_sum1;
+    s_w[i0] = p0;
+    s_w[i1] = p1;
     __syncthreads();
 
-    // 4. Thread 0 draws d_i ~ exact saved q(x) (512 additions in SMEM = ~2 us!)
+    // 4. Exact top_p nucleus cutoff + final renormalization (s_w[0..511] is already sorted desc!)
+    if (top_p > 0.0f && top_p < 1.0f) {
+        if (tid == 0) {
+            float cdf = 0.0f;
+            float sum2 = 0.0f;
+            for (int i = 0; i < eff_k; ++i) {
+                float pi = s_w[i];
+                if (pi <= 0.0f) continue;
+                if (i == 0 || cdf < top_p) {
+                    cdf += pi;
+                    sum2 += pi;
+                } else {
+                    s_w[i] = 0.0f;
+                }
+            }
+            s_sum = sum2;
+        }
+        __syncthreads();
+        const float inv_sum2 = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+        p0 = s_w[i0] * inv_sum2;
+        p1 = s_w[i1] * inv_sum2;
+        s_w[i0] = p0;
+        s_w[i1] = p1;
+        __syncthreads();
+    }
+
+    // Save exact sorted IDs & normalized q(x)
+    if (saved_ids != nullptr) {
+        saved_ids[i0] = s_id[i0];
+        saved_ids[i1] = s_id[i1];
+    }
+    if (saved_probs != nullptr) {
+        saved_probs[i0] = p0;
+        saved_probs[i1] = p1;
+    }
+
+    // 5. Thread 0 draws a0 ~ q(x) (and optional without-replacement b0 ~ norm(q \ {a0})!)
+    const uint64_t rng_key =
+        seed ^
+        (static_cast<uint64_t>(step_counter) * 0x9E3779B97F4A7C15ULL) ^
+        (static_cast<uint64_t>(step_idx + 1) * 0xD6E8FEB86659FD93ULL);
+
     if (tid == 0) {
-        const float u = splitmix64_u01(d_sp->seed ^ (static_cast<uint64_t>(step_idx + 1) * 0xD6E8FEB86659FD93ULL));
+        const float u1 = splitmix64_u01(rng_key);
         float acc = 0.0f;
         int chosen = 0;
-        for (int i = 0; i < 512; ++i) {
-            if (s_val[i] > 0.0f) {
+        for (int i = 0; i < eff_k; ++i) {
+            const float wi = s_w[i];
+            if (wi > 0.0f) {
                 chosen = i;
-                acc += s_val[i];
-                if (u <= acc) break;
+                acc += wi;
+                if (u1 <= acc) break;
             }
         }
-        *dst_tok = s_id[chosen];
+        s_chosen_a = chosen;
+        s_rem_mass = fmaxf(0.0f, 1.0f - s_w[chosen]);
+        if (dst_tok != nullptr) *dst_tok = s_id[chosen];
     }
+
+    if (dst_tok_b0 != nullptr || saved_probs_b0 != nullptr) {
+        __syncthreads();
+        const int   ca  = s_chosen_a;
+        const float rem = s_rem_mass;
+        const bool  has_rem = (rem > 1e-7f);
+        const float inv_rem = has_rem ? (1.0f / rem) : 0.0f;
+
+        if (saved_probs_b0 != nullptr) {
+            if (has_rem) {
+                saved_probs_b0[i0] = (i0 == ca) ? 0.0f : (p0 * inv_rem);
+                saved_probs_b0[i1] = (i1 == ca) ? 0.0f : (p1 * inv_rem);
+            } else {
+                const int fallback_b = (ca == 0) ? 1 : 0;
+                saved_probs_b0[i0] = (i0 == fallback_b) ? 1.0f : 0.0f;
+                saved_probs_b0[i1] = (i1 == fallback_b) ? 1.0f : 0.0f;
+            }
+        }
+        if (tid == 0 && dst_tok_b0 != nullptr) {
+            int chosen_b = (ca == 0) ? 1 : 0;
+            if (has_rem) {
+                const float u2 = splitmix64_u01(rng_key ^ 0xBF58476D1CE4E5B9ULL);
+                float acc = 0.0f;
+                for (int i = 0; i < eff_k; ++i) {
+                    if (i == ca) continue;
+                    const float wi = s_w[i] * inv_rem;
+                    if (wi > 0.0f) {
+                        chosen_b = i;
+                        acc += wi;
+                        if (u2 <= acc) break;
+                    }
+                }
+            }
+            *dst_tok_b0 = s_id[chosen_b];
+        }
+    }
+}
+
+inline void launch_sample_draft_top512_v9(
+    const int32_t* d_cand_ids,
+    const float* d_cand_vals,
+    const DraftSampleParamsGpu* d_sp,
+    int step_idx,
+    int32_t* d_dst_tok_a0,
+    int32_t* d_saved_ids,
+    float* d_saved_probs,
+    int32_t* d_dst_tok_b0 = nullptr,
+    float* d_saved_probs_b0 = nullptr,
+    cudaStream_t stream = nullptr) {
+    sample_draft_top512_kernel<<<1, 256, 0, stream>>>(
+        d_cand_ids, d_cand_vals, d_sp, step_idx,
+        d_dst_tok_a0, d_saved_ids, d_saved_probs,
+        d_dst_tok_b0, d_saved_probs_b0);
+}
+
+// ============================================================================
+// 12b. V9 `< 3 us` Top-4 Confidence Gate + CUDA 13 Conditional IF/ELSE Trigger
+//      Computes {a0, b0, c0, d0} + (p1, p2) over K <= 512 candidates without a full
+//      sort, evaluates `use_tree = (p2 > tau_ratio * p1)`, writes `*d_mode_out`,
+//      and invokes `cudaGraphSetConditional(h_if, use_tree)` for 1-Graph Chain<->Tree!
+// ============================================================================
+struct DraftTop4ConfOut {
+    int32_t  tok[4];    // {a0, b0, c0, d0}
+    float    p1;        // softmax probability of a0
+    float    p2;        // softmax probability of b0
+    uint32_t use_tree;  // 1 if (p2 > tau_ratio * p1), else 0
+    uint32_t _pad;
+};
+
+__global__ void __launch_bounds__(128) draft_top4_conf_if_gate_kernel(
+    const int32_t* __restrict__ cand_ids,   // [num_cands] (<= 512)
+    const float* __restrict__ cand_vals,    // [num_cands]
+    int num_cands,
+    float inv_temp,
+    float tau_ratio,
+    int32_t* __restrict__ d_top4_toks,      // optional [4]: writes {a0, b0, c0, d0}
+    uint32_t* __restrict__ d_mode_out,      // optional [1]: writes use_tree (0 or 1)
+    DraftTop4ConfOut* __restrict__ d_out,   // optional [1]: full telemetry struct
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    cudaGraphConditionalHandle h_if,
+    bool enable_conditional
+#else
+    uint64_t h_if,
+    bool enable_conditional
+#endif
+) {
+    // 128 threads (4 warps), 4 items/thread -> 4-pass register argmax + fused softmax sum (< 3 us!)
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;
+
+    __shared__ float   s_wv[4];
+    __shared__ int32_t s_wid[4];
+    __shared__ int32_t s_widx[4];
+    __shared__ float   s_top_v[4];
+    __shared__ int32_t s_top_id[4];
+    __shared__ int32_t s_win_idx;
+    __shared__ float   s_wsum[4];
+
+    const int i0 = tid, i1 = tid + 128, i2 = tid + 256, i3 = tid + 384;
+    const float raw0 = (i0 < num_cands) ? __ldg(cand_vals + i0) : -INFINITY;
+    const float raw1 = (i1 < num_cands) ? __ldg(cand_vals + i1) : -INFINITY;
+    const float raw2 = (i2 < num_cands) ? __ldg(cand_vals + i2) : -INFINITY;
+    const float raw3 = (i3 < num_cands) ? __ldg(cand_vals + i3) : -INFINITY;
+    const int32_t id0 = (i0 < num_cands) ? __ldg(cand_ids + i0) : 0x7FFFFFFF;
+    const int32_t id1 = (i1 < num_cands) ? __ldg(cand_ids + i1) : 0x7FFFFFFF;
+    const int32_t id2 = (i2 < num_cands) ? __ldg(cand_ids + i2) : 0x7FFFFFFF;
+    const int32_t id3 = (i3 < num_cands) ? __ldg(cand_ids + i3) : 0x7FFFFFFF;
+
+    float v0 = isfinite(raw0) ? raw0 : -INFINITY;
+    float v1 = isfinite(raw1) ? raw1 : -INFINITY;
+    float v2 = isfinite(raw2) ? raw2 : -INFINITY;
+    float v3 = isfinite(raw3) ? raw3 : -INFINITY;
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float   bv = v0; int32_t bid = id0; int32_t bidx = i0;
+        if (v1 > bv || (v1 == bv && id1 < bid)) { bv = v1; bid = id1; bidx = i1; }
+        if (v2 > bv || (v2 == bv && id2 < bid)) { bv = v2; bid = id2; bidx = i2; }
+        if (v3 > bv || (v3 == bv && id3 < bid)) { bv = v3; bid = id3; bidx = i3; }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov   = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oid  = __shfl_xor_sync(0xFFFFFFFFu, bid, off);
+            const int32_t oidx = __shfl_xor_sync(0xFFFFFFFFu, bidx, off);
+            if (ov > bv || (ov == bv && oid < bid)) { bv = ov; bid = oid; bidx = oidx; }
+        }
+        if (lane == 0) { s_wv[warp] = bv; s_wid[warp] = bid; s_widx[warp] = bidx; }
+        __syncthreads();
+        if (tid == 0) {
+            float gbv = s_wv[0]; int32_t gbid = s_wid[0]; int32_t gbidx = s_widx[0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (s_wv[w] > gbv || (s_wv[w] == gbv && s_wid[w] < gbid)) {
+                    gbv = s_wv[w]; gbid = s_wid[w]; gbidx = s_widx[w];
+                }
+            }
+            s_top_v[k]  = gbv;
+            s_top_id[k] = gbid;
+            s_win_idx   = gbidx;
+        }
+        __syncthreads();
+        if (k < 3) {
+            const int32_t wi = s_win_idx;
+            if (i0 == wi) v0 = -INFINITY;
+            if (i1 == wi) v1 = -INFINITY;
+            if (i2 == wi) v2 = -INFINITY;
+            if (i3 == wi) v3 = -INFINITY;
+        }
+    }
+
+    const float max_v = s_top_v[0];
+    float sm = (isfinite(raw0) ? __expf((raw0 - max_v) * inv_temp) : 0.0f) +
+               (isfinite(raw1) ? __expf((raw1 - max_v) * inv_temp) : 0.0f) +
+               (isfinite(raw2) ? __expf((raw2 - max_v) * inv_temp) : 0.0f) +
+               (isfinite(raw3) ? __expf((raw3 - max_v) * inv_temp) : 0.0f);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);
+    if (lane == 0) s_wsum[warp] = sm;
+    __syncthreads();
+
+    if (tid == 0) {
+        const float tot = (s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3]);
+        const float p1 = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 1.0f;
+        const float p2 = (tot > 0.0f && isfinite(tot) && isfinite(s_top_v[1]))
+                             ? (__expf((s_top_v[1] - max_v) * inv_temp) / tot)
+                             : 0.0f;
+        const uint32_t use_tree = (p2 > tau_ratio * p1) ? 1u : 0u;
+
+        if (d_top4_toks != nullptr) {
+            d_top4_toks[0] = s_top_id[0];
+            d_top4_toks[1] = s_top_id[1];
+            d_top4_toks[2] = s_top_id[2];
+            d_top4_toks[3] = s_top_id[3];
+        }
+        if (d_mode_out != nullptr) *d_mode_out = use_tree;
+        if (d_out != nullptr) {
+            d_out->tok[0]   = s_top_id[0];
+            d_out->tok[1]   = s_top_id[1];
+            d_out->tok[2]   = s_top_id[2];
+            d_out->tok[3]   = s_top_id[3];
+            d_out->p1       = p1;
+            d_out->p2       = p2;
+            d_out->use_tree = use_tree;
+            d_out->_pad     = 0u;
+        }
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+        if (enable_conditional) {
+            cudaGraphSetConditional(h_if, use_tree);
+        }
+#else
+        (void)h_if; (void)enable_conditional;
+#endif
+    }
+}
+
+inline void launch_draft_top4_conf_if_gate(
+    const int32_t* d_cand_ids,
+    const float* d_cand_vals,
+    int num_cands,
+    float inv_temp,
+    float tau_ratio,
+    int32_t* d_top4_toks,
+    uint32_t* d_mode_out,
+    DraftTop4ConfOut* d_out = nullptr,
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    cudaGraphConditionalHandle h_if = 0,
+#else
+    uint64_t h_if = 0,
+#endif
+    bool enable_conditional = false,
+    cudaStream_t stream = nullptr) {
+    draft_top4_conf_if_gate_kernel<<<1, 128, 0, stream>>>(
+        d_cand_ids, d_cand_vals, num_cands, inv_temp, tau_ratio,
+        d_top4_toks, d_mode_out, d_out, h_if, enable_conditional);
 }
 
 // ============================================================================

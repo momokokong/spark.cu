@@ -1,0 +1,18 @@
+{
+  "cold_8k": {
+    "tag": "COLD-1798042248",
+    "prompt_tokens": 7957,
+    "ttft_ms": 1709.59,
+    "total_ms": 1943.97,
+    "prefill_tok_s": 4654.3,
+    "chunks": 14
+  },
+  "warm_8k": {
+    "tag": "COLD-1798042248",
+    "prompt_tokens": 7957,
+    "ttft_ms": 183.97,
+    "total_ms": 429.68,
+    "prefill_tok_s": 43251.6,
+    "chunks": 14
+  }
+}
