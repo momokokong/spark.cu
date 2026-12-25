@@ -1,0 +1,35 @@
+{
+  "timestamp": "2026-12-22T03:49:21Z",
+  "url": "http://127.0.0.1:8889",
+  "model": "nemochonk-heretic-v7",
+  "effort": "low",
+  "tech2wild": {
+    "temperature": 0.0,
+    "effort": "low",
+    "max_tokens": 600,
+    "levels": {
+      "C1": {
+        "concurrency": 1,
+        "requests": 10,
+        "per_stream_median_tps": 100.72,
+        "agg_tps": 87.12,
+        "ttft_median_ms": 169.2,
+        "total_tokens": 2920,
+        "wall_s": 33.52,
+        "by_category_tps": {
+          "coding": 105.22,
+          "reasoning": 95.18,
+          "json": 115.84,
+          "html": 113.97,
+          "prose": 98.43,
+          "narrative": 77.87,
+          "summary": 85.75,
+          "format": 115.46,
+          "sql": 98.67,
+          "math": 102.76
+        },
+        "mtp": null
+      }
+    }
+  }
+}
