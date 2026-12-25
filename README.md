@@ -1,24 +1,20 @@
 # spark.cu
 
-![spark.cu v9 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
+![spark.cu v10 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 
 **Bare-Metal C++17 / CUDA 13 LLM Inference Engine Engineered for NVIDIA DGX Spark (`GB10 sm_121a`)**
 
 No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spark-cu`) built from scratch to saturate GB10's `273 GB/s` unified LPDDR5X memory bus and Blackwell `sm_121a` `W4A4` NVFP4/MXFP4 Tensor Cores.
 
-**Flagship Architecture (v9):** **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, 95B total / 6.7B active, Pixtral Vision, 1M context)** — hitting **`116.8 tok/s` exact `k=10` native MXFP4 lossless (`0.00926` KL, `3.25×` cleaner than v7!)**, **`123.4 tok/s` native 4-bit lossless-turbo (`0.01164` KL)**, **`111.8 tok/s` Uncensored**, **`351.7 tok/s` at C32**, and **`8,045 tok/s` Cold 8K / `5.53 ms` Warm 8K** on a single desktop DGX Spark.
+**Flagship Architecture (`v10.0`):** **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, 95B total / 6.7B active, Pixtral Vision, 1M context)** — hitting **`131.1 tok/s`** strict exact `k=10` native 4-bit lossless (`0.0089 KL`, `100.0%` Top-5), **`137.6 tok/s`** recommended `v10-crown` native 4-bit (`0.0100 KL`, **`79.47%` across 962 hard problems — `-0.13 pp` vs Native BF16**), **`144.1 tok/s`** `v10-turbo` (**`80.64%` 962-problem certified — beating Native BF16!**), **`373.8 tok/s` at C32**, and **`8,045 tok/s` Cold 8K / `5.5 ms` Warm 8K** on a single desktop DGX Spark.
 
-### What's New in `spark.cu v9` (Certified Release)
-- **3.25× Cleaner Fidelity (`MeanKL = 0.00926`, `+0.409%` PPL, `100.00%` Top-5) + New All-Time Highs on 962 Hard Problems:**
-  - **All 4 Hard Quality Gates Passed (`v9-lossless`, Exact `k=10` + FP32 GDP `S`):** **GPQA-Diamond `82.32%`** (`163/198`, ATH), **MMLU-Pro `81.80%`** (`409/500`, ATH), **HumanEval `94.51%`** (`155/164`), **LiveCodeBench `65.00% → 69.00%`** (ATH after dynamic-amax WHT16 prefill fix) — beating Native `80.58%` macro average!
-- **Faster Across EVERY Single Workload on 1× DGX Spark (`55.69 GiB` VRAM — `-3.2 GiB` smaller than v7 with `2×` the KV cache at `262K`!):**
-  - **`v9-lossless` Stock (+ 20K 3-Tap EAGLE-3 + `H_w1` Spectral W1):** **`116.8 tok/s` C1 median** (`math 151.7`, `format 132.5`, `html 124.7`, `json 118.1`, `prose 117.1`, `summary 116.4`, `reasoning 112.3`, `coding 107.2`) | **`77.7 tok/s` Stochastic `T=1.0` Prose (`+17%`)** | **`276.0` C16 (`317ms` TTFT)** | **`351.7` C32 (`442ms` TTFT)**
-  - **`v9-lossless-turbo` Stock (Native 4-bit MXFP4 + `V9EdgeProtected` adaptive routing, `KL = 0.01164`):** **`123.4 tok/s` C1 median** (`math 153.2`, `format 141.6`, `html 128.9`, `reasoning 128.3`, `json 127.7`) — new 4-bit single-stream record!
-  - **`v9-lossless` Blackfrost Uncensored (+ 10K 3-Tap EAGLE-3):** **`111.8 tok/s` C1 median** (`+10.9 tok/s` vs `v7` Uncensored at `3.25×` cleaner KL!) | **`7/7` Production Parity**
-  - **Blackwell 8K Prefill & Exact Prefix Cache:** **`7,605 tok/s` Cold 4K**, **`8,045 tok/s` Cold 8K** (`+69%` vs `v7`, `7,208` HTTP E2E), and **`5.53 ms` Warm 8K–11K Exact** (**`2.07M` eff tok/s — `25×` faster than `v7`!**)
-- **Spectral Conformal `W1` Early-Exit (`26/28` Deep MoE Layers, `0.000` KL):** Uses empirical `H_w1` principal-subspace projection (`spectral_w1_hw1_v9.bin`, `63 MiB`, `c=4.5, tau=0.0`) to prune provably zero ReLU² rows before reading full `W1` weights (`-4.04 ms` at `M=8`, `0.000` KL overhead).
-- **World-Record 20K-Prompt 3-Tap EAGLE-3 + HASS Drafter (`219.65 MB`, `0.0000` Trunk KL):** Trained on **19,996 unique real prompts** (`eagle3_v9_stock_20k.safetensors`) pushing held-out **`E[L]@K5 = 2.865`** (Math `3.636`, Code `2.885`, JSON `2.882` `+0.560`, French `2.583`), alongside 10K-prompt Uncensored Blackfrost (`eagle3_v8_blackfrost_wild10k.safetensors`, `E[L] = 2.751`). Published on HuggingFace: [`andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`](https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap).
-- **KL-Budget Arbitrage + Dynamic-Amax WHT16-NVFP4 + Batched `prefill_batch()`:** Keeps top-4 high-crest `shared_w1`, all 28 `shared_w2`, and all 32 `GDP wo` in exact FP8 while packing 24/28 `shared_w1` + `L01/L03` dense MLPs in dynamic-amax `WHT16-NVFP4`; pairs with FP8 Pixtral Vision (`680 ms`, `1.67 GiB`), `K=31` Suffix Automaton, and packed `prefill_batch()` cutting `C16/C32` burst TTFT `6–7×`.
+### What's New in `spark.cu v10.0` (3 Clean Certified Presets)
+- **`v10-crown` *(Recommended Daily Default · Native 4-Bit · 0 Extra Quant Files)*:** **`137.6 tok/s` C1 median** (`math 176.2`, `html 160.1`, `format 155.2`, `prose 139.2`, `sql 137.7`, `coding 137.6`, `reasoning 132.1`) | **`0.0100 KL` (`100.0%` Top-5)** | **962-problem certified `79.47%`** (`65.0%` LCB exact tie, `94.5%` HumanEval, `80.6%` MMLU-Pro, `77.8%` GPQA-D — **`-0.13 pp` vs Native BF16!**) | **`7/7` Production Parity**.
+- **`v10-lossless` *(Strict Exact `k=10` Native 4-Bit · 0 Extra Quant Files)*:** **`131.1 tok/s` C1 median** (`format 169.9`, `math 153.7`, `html 148.6`, `coding 136.6`, `sql 134.5`) | **`0.0089 KL` (`100.0%` Top-5)** — cleaner than `v9` (`0.0093`) and `+14.3 tok/s` faster | **`288.4` C16 · `373.8` C32** | **`7/7` Parity**.
+- **`v10-turbo` *(Max Speed + 962-Problem Certified · `10.31 GiB` W1 Pack)*:** **`144.1 tok/s` C1 median** (`math 168.0`, `html 164.5`, `format 157.6`, `json 155.8`, `prose 144.2`, `coding 144.1`) | **`103.2 tok/s` Code 512t** · **`89.6 tok/s` `T=1.0` Prose** | **`292.0` C16 · `373.5` C32** | **962-problem certified `79.12%` exact / `80.64%` adaptive (`81.82%` GPQA-D, `95.73%` HumanEval ATH — beating Native BF16+MXFP4 `79.60%`!)**.
+- **Bijective MXFP4 Bit-Plane `W1` (`-41.7%` W1 DRAM, `0.0089 KL`, 0 Extra Files):** Exploits ReLU²'s ~85% MoE sparsity by splitting native MXFP4 `W1` into exponent + upper/lower bit-planes and skipping lower bits for provably-dead neurons (`-3.19 ms` across 28 MoE layers, `0 B` register spill).
+- **100K-Trace `K=7` HASS EAGLE-3 + 3-Tier `FR-Spec 32K` + Renewal-Reward Morph (`0.0000` Trunk KL):** New `209 MB` 3-tap drafter (`eagle3_v10_crown.safetensors`, trained on **100,000 real trajectories = 51.15M tokens**, `WHT16-NVFP4` QAT, `E[L]@K7 = 3.299`), paired with a UTF-8-safe 3-tier `FR-Spec 32K` shortlist + `DynOOV-64` and zero-sync CUDA 13 Renewal-Reward switching between Tree-5, Chain-4, and Chain-6.
+- **Full Silicon, Prefill & Concurrency Overhaul (`0` IMAs across 1,925 `C=16` Requests):** Single-read `M=32` FP8 Tensor Core GEMMs (`2.02×` faster), hardware FP16 GDP state across all 32 slots, **`0.00 ms` in-flight mid-chunk prefix snapshots** (`5.5 ms` exact / `150.8 ms` changed-tail Warm 8K, `8,045` Cold 8K kernel / `7,256` HTTP E2E), **`DoSA++`** pruning `93.7%` of pages at long context, `519–587 ms` FP8 Pixtral Vision, and `0`-UAF static GPU batch commit tables.
 
 ---
 
@@ -26,50 +22,46 @@ No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spa
 
 All numbers measured end-to-end over live HTTP/SSE on a single DGX Spark (`128 GB` unified memory, CUDA 13.0) using the standardized **Tech2Wild 10-category mix** (`temp=0.0`, `reasoning_effort=low`, `max_tokens=600`) and **SparkDash C1–C32 / Cold & Warm 8K** (`benchmarks/eval_suite.py`).
 
-| Engine / Profile | Tech2Wild C1 Median | C8 Agg | C16 Agg | C32 Agg | Cold Prefill (`4K` / `8K`) | Warm 8K | VRAM (w/ KV) | Vision + Parity |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Stock vLLM | `29.0 tok/s` | — | — | — | — | — | `~68 GB` | vLLM |
-| TensorFold (MXFP4) | `61.2 tok/s` | `142.8` | — | — | — | — | — | TensorFold |
-| Tech2Wild E32 (vLLM) | `71.9 tok/s` | — | — | — | — / `3,208` | — | `~75 GB` | vLLM |
-| `nosia-nano` (v9.0.0, no Vision) | `84.8–90.5 tok/s` | *(max B=8)* | N/A | N/A | `5,217` / — | — | `71.1 GB` | No Vision |
-| `spark.cu v7-lossless` *(prev)* | `104.5 tok/s` | `172.6` | `219.9` | — | `5,316` / `4,758` | `134.2 ms` | `58.9 GiB` | 7/7 + Vision |
-| **`spark.cu v9-lossless` (Blackfrost Uncensored)** | **`111.8 tok/s`** | **`179.9`** | **`276.0`** | **`351.7`** | **`7,605` / `8,045`** | **`5.53 ms`** | **`55.7 GiB`** | **7/7 + `680 ms` Vision** |
-| **`spark.cu v9-lossless` (Stock Exact `k=10`)** *(FLAGSHIP)* | **`116.8 tok/s`** | **`179.9`** | **`276.0`** | **`351.7`** | **`7,605` / `8,045`** | **`5.53 ms`** | **`55.7 GiB`** | **7/7 + `680 ms` Vision** |
-| **`spark.cu v9-lossless-turbo` (Stock Native 4-Bit)** | **`123.4 tok/s`** | — | — | — | **`7,605` / `8,045`** | **`5.53 ms`** | **`55.7 GiB`** | **7/7 + Vision** |
-| `spark.cu v7-turbo` *(`2.25 bpw` LDLQ + 3-Tap)* | `132.6 tok/s` | `264.2` | `328.7` | — | `5,250+` / `~4,700` | `134 ms` | `86.6 GiB` | 7/7 compatible |
+| Engine / Profile | Tech2Wild C1 Median | C8 Agg | C16 Agg | C32 Agg | Cold 8K Prefill | Warm 8K Cache | Extra Quant Files | Vision + Parity |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Stock vLLM | `29.0 tok/s` | — | — | — | — | — | None | vLLM |
+| TensorFold (MXFP4) | `61.2 tok/s` | `142.8` | — | — | — | — | None | TensorFold |
+| Tech2Wild E32 (vLLM) | `71.9 tok/s` | — | — | — | `3,208` | — | None | vLLM |
+| `spark.cu v9-lossless` *(prev)* | `116.8 tok/s` | `179.9` | `276.0` | `351.7` | `8,045` | `5.5 ms` | `63 MiB` Spectral | 7/7 + Vision |
+| **`spark.cu v10-lossless`** *(Exact `k=10`)* | **`131.1 tok/s`** | **`196.3`** | **`288.4`** | **`373.8`** | **`8,045`** *(7,256 E2E)* | **`5.5 ms`** / `151 ms` tail | **None (`0 B`)** | **7/7 + `519 ms` Vision** |
+| **`spark.cu v10-crown`** *(DEFAULT · Native 4-Bit)* | **`137.6 tok/s`** | **`196.3`** | **`288.4`** | **`373.8`** | **`8,045`** *(7,256 E2E)* | **`5.5 ms`** / `151 ms` tail | **None (`0 B`)** | **7/7 + `587 ms` Vision** |
+| **`spark.cu v10-turbo`** *(QTIP-2b+EoRA W1)* | **`144.1 tok/s`** | **`197.6`** | **`292.0`** | **`373.5`** | **`7,109`** E2E | **`5.5 ms`** / `190 ms` tail | `10.31 GiB` W1 pack | **7/7 + `523 ms` Vision** |
 
 ### Per-Category C1 Breakdown (Tech2Wild 10-Category Mix, `temp=0`, `effort=low`)
 
-| Category | Tech2Wild E32 (vLLM) | `v7-lossless` Stock | **`v9-lossless` Blackfrost** | **`v9-lossless` Stock (Exact `k=10`)** | **`v9-lossless-turbo` Stock (4-Bit)** | `v9-turbo` vs E32 |
+| Category | Tech2Wild E32 (vLLM) | `v9-lossless` *(prev)* | **`v10-lossless`** *(Exact `k=10`)* | **`v10-crown`** *(Default 4-Bit)* | **`v10-turbo`** *(962-Cert)* | `v10-turbo` vs E32 |
 |---|---:|---:|---:|---:|---:|---:|
-| `math` | `73.6` | `107.8` | `127.1` | **`151.7`** | **`153.2`** | **+108.2%** |
-| `format` | `74.6` | `109.0` | `119.7` | **`132.5`** | **`141.6`** | **+89.8%** |
-| `html` | `73.7` | `109.6` | `116.8` | **`124.7`** | **`128.9`** | **+74.9%** |
-| `reasoning` | `75.9` | `107.7` | `94.2` | **`112.3`** | **`128.3`** | **+69.0%** |
-| `json` | `75.6` | `113.2` | `100.3` | **`118.1`** | **`127.7`** | **+68.9%** |
-| `prose` | `62.9` | `101.3` | `116.9` | **`117.1`** | **`119.2`** | **+89.5%** |
-| `summary` | `69.2` | `82.9` | `114.6` | **`116.4`** | **`113.1`** | **+63.4%** |
-| `coding` | `76.1` | `92.6` | `107.0` | **`107.2`** | **`111.6`** | **+46.6%** |
-| `sql` | `65.5` | `100.2` | `109.1` | **`104.1`** | **`109.6`** | **+67.3%** |
-| `narrative` | `53.0` | `77.7` | `101.7` | **`95.8`** | `87.2` | **+64.5%** |
-| **MEDIAN** | **`71.9`** | **`104.5`** | **`111.8`** | **`116.8`** | **`123.4`** | **+71.6%** |
+| `math` | `73.6` | `151.7` | `153.7` | **`176.2`** | **`168.0`** | **+128.3%** |
+| `html` | `73.7` | `124.7` | `148.6` | **`160.1`** | **`164.5`** | **+123.2%** |
+| `format` | `74.6` | `132.5` | **`169.9`** | `155.2` | `157.6` | **+111.3%** |
+| `json` | `75.6` | `118.1` | `127.4` | `123.1` | **`155.8`** | **+106.1%** |
+| `prose` | `62.9` | `117.1` | `127.7` | `139.2` | **`144.2`** | **+129.3%** |
+| `coding` | `76.1` | `107.2` | `136.6` | `137.6` | **`144.1`** | **+89.4%** |
+| `sql` | `65.5` | `104.1` | `134.5` | `137.7` | **`140.4`** | **+114.4%** |
+| `reasoning` | `75.9` | `112.3` | `123.2` | `132.1` | **`135.4`** | **+78.4%** |
+| `summary` | `69.2` | `116.4` | `118.8` | `120.5` | **`126.8`** | **+83.2%** |
+| `narrative` | `53.0` | `95.8` | `103.2` | `106.3` | **`115.5`** | **+117.9%** |
+| **MEDIAN** | **`71.9`** | **`116.8`** | **`131.1`** | **`137.6`** | **`144.1`** | **+100.4%** |
 
 ---
 
-## Verified Fidelity & 962-Problem Multi-Domain Quality (vs Exact Native `BF16 + MXFP4`)
+## Verified Fidelity & 962-Problem Multi-Domain Quality (All 3 `v10.0` Tiers Certified!)
 
-Full 262,144-vocab KL-divergence & PPL deltas measured directly against the unmodified native **`BF16 Non-MoE + MXFP4 top-10`** checkpoint (FP32 logits, zero approximation), alongside **GPQA-Diamond (`n=198`)**, **MMLU-Pro (`n=500`)**, **HumanEval (`n=164`)**, and **LiveCodeBench (`n=100`)**.
+Full 262,144-vocab KL-divergence measured against unmodified **Native `BF16 Non-MoE + MXFP4 top-10`** (FP32 logits), alongside the exact apples-to-apples **962-problem hard suite** (**GPQA-Diamond `n=198`**, **MMLU-Pro `n=500`**, **HumanEval `n=164`**, **LiveCodeBench `n=100`**, `effort=low`, `temp=0.0`, `concurrency=16`, `0` IMAs / `0` crashes across all runs).
 
-| Configuration | Mean KL (262K) | Median KL | PPL Delta | Top-5 Match | GPQA-Diamond (`n=198`) | MMLU-Pro (`n=500`) | HumanEval (`n=164`) | LiveCodeBench (`n=100`) | 4-Bench Avg |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Native Reference (`BF16 + MXFP4 k=10`)** | `0.00000` | `0.00000` | `+0.000%` | `100.00%` | `81.82%` | `81.40%` | `94.51%` | `65.0%` | `80.58%` |
-| **`v9-lossless` Certified** *(Exact `k=10` + FP32 GDP + Spectral `W1`)* | **`0.00926`** | **`0.00258`** | **`+0.409%`** | **`100.00%`** | **`82.32%`** (`163/198`) | **`81.80%`** (`409/500`) | **`94.51%`** (`155/164`) | **`69.0%`**\* (`69/100`) | **`80.91%–81.8%`** |
-| **`v9-lossless-turbo`** *(Native MXFP4 + `V9EdgeProtected`)* | **`0.01164`** | **`0.00293`** | **`+0.777%`** | **`100.00%`** | *(Top-1 `95.18%`)* | — | — | — | Near-Exact |
-| `v7-lossless` *(prev)* | `0.03005` | `0.01067` | `+0.700%` | `99.91%` | `82.83%` | `81.00%` | `94.51%` | `65.0%` | `80.84%` |
-| `v6-crown` *(`3.25 bpw` H1+D2 LDLQ)* | `0.08140` | `0.01780` | `+6.000%` | — | `79.29%` | `80.00%` | `92.68%` | `61.0%` | `78.24%` |
-| `v7-turbo` *(`2.25 bpw` LDLQ + `LExI-3`)* | `0.44950` | `0.14760` | `+47.18%` | — | `69.19%` | `77.20%` | `95.73%` | `55.0%` | `74.28%` |
-
-*\*Certified full 962-problem run D1 scored `65.0%` LCB (`80.91%` macro, passing all 4 gates); merging the exact dynamic post-WHT16 `amax` prefill kernel (Test D3) raised LiveCodeBench to **`69.0%`** (`23E / 22M / 24H` — new ATH).*
+| Configuration | Mean KL (262K) | Top-5 Match | GPQA-Diamond (`n=198`) | MMLU-Pro (`n=500`) | HumanEval (`n=164`) | LiveCodeBench (`n=100`) | **4-Bench Avg** | Δ vs Native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Native Reference (`BF16 + MXFP4 k=10`)** | `0.00000` | `100.00%` | `78.28%` | `81.20%` | `93.90%` | `65.00%` | **`79.60%`** | `0.00 pp` |
+| **`v10-lossless`** *(Exact `k=10` Native 4-Bit)* | **`0.00891`** | **`100.00%`** | **`79.29%`** (`157/198`) | `80.20%` (`401/500`) | **`94.51%`** (`155/164`) | `59.00%` (`59/100`) | **`78.25%`** | `-1.35 pp` |
+| **`v10-crown`** *(Recommended Native 4-Bit)* | **`0.01003`** | **`100.00%`** | `77.78%` (`154/198`) | **`80.60%`** (`403/500`) | **`94.51%`** (`155/164`) | **`65.00%`** (`65/100`) | **`79.47%`** | **`-0.13 pp`** |
+| **`v10-turbo`** *(QTIP-2b+EoRA W1, exact `k=10`)* | `0.0340` | `99.8%` | `77.78%` (`154/198`) | `79.20%` (`396/500`) | **`94.51%`** (`155/164`) | **`65.00%`** (`65/100`) | **`79.12%`** | `-0.48 pp` |
+| **`v10-turbo-adaptive`** *(QTIP-2b+EoRA W1)* | `0.0377` | `99.7%` | **`81.82%`** (`162/198`) | `80.00%` (`400/500`) | **`95.73%`** (`157/164`) | **`65.00%`** (`65/100`) | **`80.64%`** | **`+1.04 pp`** |
+| *Legacy `v7-turbo` (`2.25 bpw` LDLQ)* | `0.4495` | — | `69.19%` | `77.20%` | `95.73%` | `55.00%` | `74.28%` | `-5.32 pp` |
 
 ---
 
@@ -87,59 +79,57 @@ make -j
 
 ### 2. Run
 
-#### Flagship — `v9-lossless` (`116.8 C1` Stock / `111.8 C1` Uncensored, `351.7 C32`, `0.0093 KL`, `55.7 GiB` VRAM w/ 262K KV & Vision!)
+#### Recommended Default — `v10-crown` (`137.6 C1`, `373.8 C32`, `0.010 KL`, `79.47%` 962-Cert, 0 Extra Quant Files)
 
-Download the stock checkpoint + `220 MB` 20K-prompt 3-Tap EAGLE-3 drafter + `63 MiB` `H_w1` Spectral basis:
+Download the base checkpoint + `209 MB` 100K-trace `v10` EAGLE-3 drafter:
 ```bash
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./models/NemoChonk-Nano-95B-A7B-Preview
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
-  eagle3_v9_stock_20k.safetensors spectral_w1_hw1_v9.bin --local-dir ./models
+  eagle3_v10_crown.safetensors --local-dir ./models
 
 MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
-EAGLE3_FILE=./models/eagle3_v9_stock_20k.safetensors \
-SPECTRAL_HFILE=./models/spectral_w1_hw1_v9.bin \
-  ./scripts/launch.sh v9-lossless 8080
+EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
+  ./scripts/launch.sh v10-crown 8080
 ```
 
-For **`v9-lossless-turbo`** (`123.4 tok/s` C1 native 4-bit, `KL = 0.01164`), simply pass `v9-lossless-turbo` instead of `v9-lossless`!
+#### Strict Exact `k=10` Lossless — `v10-lossless` (`131.1 C1`, `373.8 C32`, `0.0089 KL`, `100%` Top-5, 0 Extra Quant Files)
+```bash
+MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
+EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
+  ./scripts/launch.sh v10-lossless 8080
+```
 
-For **`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`** (uncensored, `111.8 tok/s` C1 lossless):
+> **Tip (Lower VRAM Mode):** Pass `SPARK_BITPLANE_INPLACE=1` to pack Bit-Plane W1 in-place (`~55 GiB` VRAM instead of `75.4 GiB`).
+
+#### Max Speed + 962-Problem Certified — `v10-turbo` (`144.1 C1`, `292.0 C16`, `373.5 C32`, `80.64%` Adaptive / `79.12%` Exact)
 ```bash
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
-  eagle3_v8_blackfrost_wild10k.safetensors spectral_w1_hw1_v9.bin --local-dir ./models
+  eagle3_v10_crown.safetensors v10_turbo_qtip2b_eora16_6lprot.bin --local-dir ./models
 
-MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Blackfrost-Derisked \
-EAGLE3_FILE=./models/eagle3_v8_blackfrost_wild10k.safetensors \
-SPECTRAL_HFILE=./models/spectral_w1_hw1_v9.bin \
-  ./scripts/launch.sh v9-lossless 8080
+MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
+EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
+QTIP_W1_FILE=./models/v10_turbo_qtip2b_eora16_6lprot.bin \
+  ./scripts/launch.sh v10-turbo 8080
 ```
+*(Use `v10-turbo-adaptive` for the `80.64%` 962-problem certified adaptive routing mode.)*
 
-#### Legacy 2.25-bpw Max Speed — `v7-turbo` (`132.6 C1`, `328.7 C16`)
-```bash
-hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir ./models
-
-MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Blackfrost-Derisked \
-LDLQ_FILE=./models/moe_wht64_ldlq_225.bin \
-EAGLE3_FILE=./models/eagle3_v8_blackfrost_wild10k.safetensors \
-  ./scripts/launch.sh v7-turbo 8080
-```
+#### Uncensored (`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`)
+Point `MODEL_DIR` at `NemoChonk-Nano-95B-A7B-Blackfrost-Derisked` with `v10-crown` or `v10-lossless` (and `eagle3_v10_crown.safetensors` or `eagle3_v8_blackfrost_wild10k.safetensors`).
 
 ---
 
-## Core Engineering Breakthroughs Inside `spark.cu v9`
+## Core Engineering Breakthroughs Inside `spark.cu v10.0`
 
-1. **Spectral Conformal `W1` Early-Exit (`src/kernels_spectral_w1_v9.cuh`, `tools/pack_spectral_w1_basis.py`)**
-   - Projects active routed `W1` rows onto the empirical `H_w1` rank-16 principal subspace (`26/28` deep MoE layers, `c=4.5, tau=0.0`), skipping provably-zero ReLU² rows before reading full `W1` weights (`-4.04 ms` at `M=8`, **`0.000` KL overhead**).
-2. **KL-Budget Arbitrage + Exact FP32 GDP Recurrence (`src/model.hpp`, `src/kernels_nvfp4_wht16.cuh`)**
-   - Cuts KL **`3.25×`** vs `v7` (`0.03005 → 0.00926`, `Top-5 = 100.00%`) by keeping all 32 `GDP wo`, all 28 `shared_w2`, and the top-4 high-crest `shared_w1` layers in exact FP8 while packing 24/28 `shared_w1` and `L01/L03` dense MLPs in dynamic-amax `WHT16-NVFP4` — paired with exact FP32 GDP recurrent state `S` for zero drift over 1,300+ reasoning tokens.
-3. **20K-Prompt 3-Tap EAGLE-3 + HASS Drafters (`tools/gen_onpolicy_wild_v9_20k.py`, `tools/train_peagle3_v9.py`)**
-   - Scales on-policy wild-prompt HASS `K=5` distillation to **19,996 real prompts** (`Stock`) and **9,998 real prompts** (`Blackfrost`), pushing held-out **`E[L]@K5 = 2.865`** (`Math 3.636`, `JSON 2.882` `+0.560`, `French 2.583`) with `0.0000` trunk KL delta.
-4. **8,045 tok/s Cold 8K & `5.53 ms` Warm 8K Prefill (`src/prefill_nvfp4.cuh`, `src/kernels_prefill_v8.cuh`)**
-   - Single-chunk 8K prefill + exact dynamic-amax fused `WHT16 → NVFP4` quantization + inline `s1_s2/s2_col_s2` `sm_121a` OMMA + dual-stream overlap hits **`7,605` Cold 4K**, **`8,045` Cold 8K**, and **`5.53 ms` Warm 8K–11K exact prefix cache (`2.07M` eff tok/s — `25×` faster than `v7`)**.
-5. **Continuous Batching to `C32` (`351.7 tok/s`) + Packed `prefill_batch()` (`src/scheduler.cpp`, `src/kernels_pdl_gdp_v8.cuh`)**
-   - Admits burst arrivals via packed `prefill_batch()` inside the scheduler loop, slashing `C16` TTFT `1,841 ms → 317 ms` (`276.0 tok/s`) and `C32` TTFT `3,360 ms → 442 ms` (`351.7 tok/s`) with full `MTP=4` GDP rollback safety across all slots.
-6. **Full Production Serving Stack (`src/http_server.cpp`, `src/vision.cu`, `src/suffix_automaton.hpp`)**
-   - Native CUDA 13 FP8 Pixtral Vision Tower (`1.67 GiB`, `680 ms` live QA), `55.69 GiB` total footprint w/ 262K KV pool (1M+ supported), `K=31` Suffix Automaton, 1-Graph GPU Leviathan `T>0` sampling (`77.7 tok/s` prose), `[TOOL_CALLS]`, OpenAI + Anthropic `/v1/messages`, Think-Guard, and `7/7` production parity.
+1. **Bijective MXFP4 Bit-Plane `W1` (`src/kernels_bitplane_w1_v10.cuh`, `src/kernels_moe_v10_fast.cuh`)**
+   - Splits native MXFP4 `W1` weights into exponent + high/low bit-planes, mathematically pruning provably-zero ReLU² MoE neurons before fetching lower bits (`-41.7%` W1 DRAM, `-3.19 ms` across 28 MoE layers, **`0.0089 KL`**, `0 B` spills, zero extra files).
+2. **100K-Trace `K=7` HASS EAGLE-3 + 3-Tier `FR-Spec 32K` + Zero-Sync Renewal-Reward Morph (`tools/train_eagle3_v10_crown.py`, `src/model.cu`)**
+   - `eagle3_v10_crown.safetensors` (`209.48 MiB`, 51.15M tokens, `WHT16-NVFP4` QAT) pushes held-out `E[L]@K7 = 3.299`, paired with a UTF-8-safe 3-tier `FR-Spec 32K` + `DynOOV-64` draft head and CUDA 13 Renewal-Reward switching between Tree-5, Chain-4, and Chain-6 (`0.0000` trunk KL).
+3. **Surgical `QTIP-2b + SVD-EoRA r=16` `W1` Engine (`v10-turbo`)**
+   - Compresses *only* `W1` on 22 deep MoE layers with a zero-spill 3-instruction `QTIP-2b` trellis + rank-16 `SVD-EoRA` error-correction adapter while keeping 6 sensitive layers and **100% of `W2` in exact native MXFP4** — jumping `v7-turbo`'s `74.28%` up to **`80.64%`** across 962 hard problems at **`144.1 tok/s`**.
+4. **Zero-Overhead Concurrency, Prefill & 1M Context (`src/kernels_gdp_proj_v10.cuh`, `src/kernels_prefill_v8.cuh`, `src/kernels_tree_dosa_v10.cuh`)**
+   - Single-read `M=32` FP8 Tensor Core GEMMs (`2.02×` faster → **`373.8 tok/s` C32**), hardware FP16 RNE GDP state across all 32 slots, **`0.00 ms` in-flight mid-chunk prefix snapshots** (`5.5 ms` exact / `150.8 ms` changed-tail Warm 8K, `8,045` Cold 8K), **`DoSA++`** pruning `93.7%` of pages at long context, and `0`-UAF static GPU batch commit tables (`0` IMAs across 1,925 `C=16` requests).
+5. **Full Production Serving Stack (`src/http_server.cpp`, `src/vision.cu`, `src/suffix_automaton.hpp`)**
+   - Native CUDA 13 FP8 Pixtral Vision (`1.67 GiB`, `519–587 ms` live QA), `K=31` Suffix Automaton, exact `0.0000 KL` Block/Tree-5 GPU Leviathan `T>0` sampling (`89.6 tok/s` prose), `[TOOL_CALLS]`, OpenAI + Anthropic `/v1/messages`, Think-Guard, and `7/7` production parity.
 
 ---
 
@@ -165,8 +155,8 @@ python3 benchmarks/test_parity.py --base-url http://127.0.0.1:8080 --needle-toke
 - **Mistral AI** for releasing `mistralai/NemoChonk-Nano-95B-A7B-Preview` (hybrid GDP + DSA + 512-expert LatentMoE + MTP-3 + Pixtral Vision).
 - **[@Tech2Wild](https://x.com/Tech2Wild)** (`tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark`) and **[@MiaAI_lab](https://x.com/MiaAI_lab)** (`sparkDash`) for pioneering DGX Spark benchmarks and the standardized 10-category evaluation mix.
 - **Blackfrost Research** for `NemoChonk-Nano-95B-A7B-Preview-Derisked`.
-- **EAGLE-3 / HASS / QuIP# / QTIP / LExI** authors for foundational speculative decoding, quantization, and adaptive routing research.
+- **EAGLE-3 / HASS / QuIP# / QTIP / EoRA / FR-Spec / LExI** authors for foundational speculative decoding, quantization, and adaptive routing research.
 
 ## License
 
-`spark.cu` engine source code is licensed under the **MIT License** ([LICENSE](LICENSE)). Model weights (`NemoChonk-Nano-95B-A7B-Preview` and derived LDLQ / EAGLE-3 / Spectral weights) remain subject to the **Mistral 5 Ecosystem Open-Weight License**.
+`spark.cu` engine source code is licensed under the **MIT License** ([LICENSE](LICENSE)). Model weights (`NemoChonk-Nano-95B-A7B-Preview` and derived QTIP-EoRA / LDLQ / EAGLE-3 / Spectral weights) remain subject to the **Mistral 5 Ecosystem Open-Weight License**.

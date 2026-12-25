@@ -17,8 +17,69 @@
 
 #include <cstdint>
 #include <cmath>
+#include <utility>
 
 namespace chonk::kernels {
+
+namespace detail_misc_pdl {
+
+__device__ __forceinline__ void pdl_wait_if(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < enable_pdl; ++i) {
+        asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+__device__ __forceinline__ void pdl_launch_dependents_if(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    if (enable_pdl != 0u) {
+        asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_coh_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+template <typename... Params, typename... Args>
+inline void launch_pdl(
+    bool enable_pdl,
+    dim3 grid,
+    dim3 block,
+    size_t smem,
+    cudaStream_t stream,
+    void (*fn)(Params...),
+    Args&&... args)
+{
+    if (enable_pdl) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream           = stream;
+        cudaLaunchAttribute attr[1]{};
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs    = attr;
+        cfg.numAttrs = 1;
+        (void)cudaLaunchKernelEx(&cfg, fn, static_cast<Params>(std::forward<Args>(args))...);
+        return;
+    }
+    fn<<<grid, block, smem, stream>>>(static_cast<Params>(std::forward<Args>(args))...);
+}
+
+} // namespace detail_misc_pdl
 
 // Streaming evict-first 128-bit store: prevents 75.5 MB wide-residual streams from polluting L2 during prefill!
 __device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
@@ -778,7 +839,8 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ Y_out,                // [T, D]
     int D,
     float eps,
-    int T) {
+    int T,
+    uint32_t pdl_mode = 0u) {
 
     const int t = blockIdx.x;
     if (t >= T) return;
@@ -786,16 +848,24 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
+    // Static immutable weights preloaded BEFORE pdl_wait (overlaps with predecessor tail!)
     __shared__ float beta[3], gamma[3], alpha[3];
     if (tid < 3) {
-        float wl = __bfloat162float(write_logit[tid]);
-        float rl = __bfloat162float(retention_logit[tid]);
-        float rd = __bfloat162float(read_logit[tid]);
+        float wl = __bfloat162float(__ldg(write_logit + tid));
+        float rl = __bfloat162float(__ldg(retention_logit + tid));
+        float rd = __bfloat162float(__ldg(read_logit + tid));
         beta[tid]  = 2.0f / (1.0f + expf(-wl));
         gamma[tid] = 1.0f - max_forget / (1.0f + expf(rl));
         alpha[tid] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-rd))));
     }
+    const int n_u4 = D >> 3;
+    const bool fast384 = (blockDim.x == 384 && D <= 3072);
+    const uint4 nw_pre = (fast384 && tid < n_u4)
+        ? ld_nc_u4(reinterpret_cast<const uint4*>(norm_w) + tid)
+        : make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
+
+    detail_misc_pdl::pdl_wait_if(pdl_mode);
 
     __nv_bfloat16* s0 = streams + (static_cast<size_t>(t) * 3 + 0) * D;
     __nv_bfloat16* s1 = streams + (static_cast<size_t>(t) * 3 + 1) * D;
@@ -808,7 +878,6 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     const float g0 = gamma[0], g1 = gamma[1], g2 = gamma[2];
     const float a0 = alpha[0], a1 = alpha[1], a2 = alpha[2];
 
-    const int n_u4 = D >> 3;
     uint4* s0_u4 = reinterpret_cast<uint4*>(s0);
     uint4* s1_u4 = reinterpret_cast<uint4*>(s1);
     uint4* s2_u4 = reinterpret_cast<uint4*>(s2);
@@ -818,15 +887,15 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     __shared__ float warp_sums[12];
     __shared__ float inv_rms;
 
-    if (blockDim.x == 384 && D <= 3072) {
+    if (fast384) {
         float mf_reg[8];
         float sum_sq = 0.0f;
         if (tid < n_u4) {
-            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
-            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
-            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
-            const uint4 uv = u_u4[tid];
-            const uint4 ev = e_u4 ? e_u4[tid] : make_uint4(0, 0, 0, 0);
+            const uint4 v0 = (T >= 256) ? ld_cs_u4(s0_u4 + tid) : detail_misc_pdl::ld_coh_u4(s0_u4 + tid);
+            const uint4 v1 = (T >= 256) ? ld_cs_u4(s1_u4 + tid) : detail_misc_pdl::ld_coh_u4(s1_u4 + tid);
+            const uint4 v2 = (T >= 256) ? ld_cs_u4(s2_u4 + tid) : detail_misc_pdl::ld_coh_u4(s2_u4 + tid);
+            const uint4 uv = detail_misc_pdl::ld_coh_u4(u_u4 + tid);
+            const uint4 ev = e_u4 ? detail_misc_pdl::ld_coh_u4(e_u4 + tid) : make_uint4(0, 0, 0, 0);
             const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
             const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
             const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -878,10 +947,11 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
         }
         __syncthreads();
 
+        detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
+
         if (tid < n_u4) {
             const float s = inv_rms;
-            const uint4 nw = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w) + tid);
-            const uint32_t nww[4] = {nw.x, nw.y, nw.z, nw.w};
+            const uint32_t nww[4] = {nw_pre.x, nw_pre.y, nw_pre.z, nw_pre.w};
             uint32_t ow[4];
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -898,11 +968,11 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     float sum_sq = 0.0f;
     int k = 0;
     for (int i = tid; i < n_u4; i += blockDim.x) {
-        const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
-        const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
-        const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
-        const uint4 uv = u_u4[i];
-        const uint4 ev = e_u4 ? e_u4[i] : make_uint4(0, 0, 0, 0);
+        const uint4 v0 = (T >= 256) ? ld_cs_u4(s0_u4 + i) : detail_misc_pdl::ld_coh_u4(s0_u4 + i);
+        const uint4 v1 = (T >= 256) ? ld_cs_u4(s1_u4 + i) : detail_misc_pdl::ld_coh_u4(s1_u4 + i);
+        const uint4 v2 = (T >= 256) ? ld_cs_u4(s2_u4 + i) : detail_misc_pdl::ld_coh_u4(s2_u4 + i);
+        const uint4 uv = detail_misc_pdl::ld_coh_u4(u_u4 + i);
+        const uint4 ev = e_u4 ? detail_misc_pdl::ld_coh_u4(e_u4 + i) : make_uint4(0, 0, 0, 0);
         const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
         const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
         const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -954,6 +1024,8 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     }
     __syncthreads();
 
+    detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
+
     const float s = inv_rms;
     const uint4* nw_u4 = reinterpret_cast<const uint4*>(norm_w);
     uint4* y_u4 = reinterpret_cast<uint4*>(y_row);
@@ -995,7 +1067,8 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ Y_out_b,              // [T, D]
     int D,
     float eps,
-    int T) {
+    int T,
+    uint32_t pdl_mode = 0u) {
 
     const int t = blockIdx.x;
     if (t >= T) return;
@@ -1003,18 +1076,29 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
+    // Static immutable weights preloaded BEFORE pdl_wait (overlaps with predecessor tail!)
     __shared__ float beta[3], gamma[3], alpha_a[3], alpha_b[3];
     if (tid < 3) {
-        float wl = __bfloat162float(write_logit[tid]);
-        float rl = __bfloat162float(retention_logit[tid]);
-        float la = __bfloat162float(read_logit_a[tid]);
-        float lb = __bfloat162float(read_logit_b[tid]);
+        float wl = __bfloat162float(__ldg(write_logit + tid));
+        float rl = __bfloat162float(__ldg(retention_logit + tid));
+        float la = __bfloat162float(__ldg(read_logit_a + tid));
+        float lb = __bfloat162float(__ldg(read_logit_b + tid));
         beta[tid]    = 2.0f / (1.0f + expf(-wl));
         gamma[tid]   = 1.0f - max_forget / (1.0f + expf(rl));
         alpha_a[tid] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-la))));
         alpha_b[tid] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-lb))));
     }
+    const int n_u4 = D >> 3;
+    const bool fast384 = (blockDim.x == 384 && D <= 3072);
+    const uint4 nwa_pre = (fast384 && tid < n_u4)
+        ? ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_a) + tid)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 nwb_pre = (fast384 && tid < n_u4)
+        ? ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_b) + tid)
+        : make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
+
+    detail_misc_pdl::pdl_wait_if(pdl_mode);
 
     __nv_bfloat16* s0 = streams + (static_cast<size_t>(t) * 3 + 0) * D;
     __nv_bfloat16* s1 = streams + (static_cast<size_t>(t) * 3 + 1) * D;
@@ -1029,7 +1113,6 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     const float aa0 = alpha_a[0], aa1 = alpha_a[1], aa2 = alpha_a[2];
     const float ab0 = alpha_b[0], ab1 = alpha_b[1], ab2 = alpha_b[2];
 
-    const int n_u4 = D >> 3;
     uint4* s0_u4 = reinterpret_cast<uint4*>(s0);
     uint4* s1_u4 = reinterpret_cast<uint4*>(s1);
     uint4* s2_u4 = reinterpret_cast<uint4*>(s2);
@@ -1039,15 +1122,15 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     __shared__ float ws_a[12], ws_b[12];
     __shared__ float inv_a, inv_b;
 
-    if (blockDim.x == 384 && D <= 3072) {
+    if (fast384) {
         float mfa[8], mfb[8];
         float sq_a = 0.0f, sq_b = 0.0f;
         if (tid < n_u4) {
-            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
-            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
-            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
-            const uint4 uv = u_u4[tid];
-            const uint4 ev = e_u4 ? e_u4[tid] : make_uint4(0, 0, 0, 0);
+            const uint4 v0 = (T >= 256) ? ld_cs_u4(s0_u4 + tid) : detail_misc_pdl::ld_coh_u4(s0_u4 + tid);
+            const uint4 v1 = (T >= 256) ? ld_cs_u4(s1_u4 + tid) : detail_misc_pdl::ld_coh_u4(s1_u4 + tid);
+            const uint4 v2 = (T >= 256) ? ld_cs_u4(s2_u4 + tid) : detail_misc_pdl::ld_coh_u4(s2_u4 + tid);
+            const uint4 uv = detail_misc_pdl::ld_coh_u4(u_u4 + tid);
+            const uint4 ev = e_u4 ? detail_misc_pdl::ld_coh_u4(e_u4 + tid) : make_uint4(0, 0, 0, 0);
             const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
             const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
             const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -1104,12 +1187,12 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
         }
         __syncthreads();
 
+        detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
+
         if (tid < n_u4) {
             const float sa = inv_a, sb = inv_b;
-            const uint4 nwa = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_a) + tid);
-            const uint4 nwb = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_b) + tid);
-            const uint32_t wa_arr[4] = {nwa.x, nwa.y, nwa.z, nwa.w};
-            const uint32_t wb_arr[4] = {nwb.x, nwb.y, nwb.z, nwb.w};
+            const uint32_t wa_arr[4] = {nwa_pre.x, nwa_pre.y, nwa_pre.z, nwa_pre.w};
+            const uint32_t wb_arr[4] = {nwb_pre.x, nwb_pre.y, nwb_pre.z, nwb_pre.w};
             uint32_t oa[4], ob[4];
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -1130,11 +1213,11 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     float sq_a = 0.0f, sq_b = 0.0f;
     int k = 0;
     for (int i = tid; i < n_u4; i += blockDim.x) {
-        const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
-        const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
-        const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
-        const uint4 uv = u_u4[i];
-        const uint4 ev = e_u4 ? e_u4[i] : make_uint4(0, 0, 0, 0);
+        const uint4 v0 = (T >= 256) ? ld_cs_u4(s0_u4 + i) : detail_misc_pdl::ld_coh_u4(s0_u4 + i);
+        const uint4 v1 = (T >= 256) ? ld_cs_u4(s1_u4 + i) : detail_misc_pdl::ld_coh_u4(s1_u4 + i);
+        const uint4 v2 = (T >= 256) ? ld_cs_u4(s2_u4 + i) : detail_misc_pdl::ld_coh_u4(s2_u4 + i);
+        const uint4 uv = detail_misc_pdl::ld_coh_u4(u_u4 + i);
+        const uint4 ev = e_u4 ? detail_misc_pdl::ld_coh_u4(e_u4 + i) : make_uint4(0, 0, 0, 0);
         const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
         const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
         const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -1191,6 +1274,8 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
     }
     __syncthreads();
 
+    detail_misc_pdl::pdl_launch_dependents_if(pdl_mode);
+
     const float sa = inv_a, sb = inv_b;
     const uint4* nwa_u4 = reinterpret_cast<const uint4*>(norm_w_a);
     const uint4* nwb_u4 = reinterpret_cast<const uint4*>(norm_w_b);
@@ -1219,8 +1304,8 @@ __global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
 }
 
 // ============================================================================
-// 4e. V9 Cross-Block Fused WideResidual Launchers (auto-selects optimal 384t/256t)
-//     Saves ~15 ms @ 4K and ~28 ms @ 8K across cross-block boundaries!
+// 4e. V9/V10 Cross-Block Fused WideResidual Launchers (auto-selects optimal 384t/256t + SM121 PDL!)
+//     Saves ~15 ms @ 4K and ~28 ms @ 8K across cross-block boundaries, plus PDL overlap on 65 launches/step!
 // ============================================================================
 inline void launch_wide_residual_write_and_read_bf16(
     __nv_bfloat16* streams,
@@ -1235,12 +1320,16 @@ inline void launch_wide_residual_write_and_read_bf16(
     int D,
     float eps,
     int T,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    bool enable_pdl = false) {
     if (T <= 0 || D <= 0) return;
     const int tpb = ((D & 7) == 0 && D <= 3072) ? 384 : 256;
-    wide_residual_write_and_read_rmsnorm_kernel<<<T, tpb, 0, stream>>>(
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    detail_misc_pdl::launch_pdl(
+        enable_pdl, dim3(static_cast<unsigned int>(T)), dim3(static_cast<unsigned int>(tpb)),
+        0u, stream, wide_residual_write_and_read_rmsnorm_kernel,
         streams, update, extra_update, write_logit, retention_logit, max_forget,
-        read_logit, norm_w, Y_out, D, eps, T);
+        read_logit, norm_w, Y_out, D, eps, T, pdl_mode);
 }
 
 inline void launch_wide_residual_write_and_dual_read_bf16(
@@ -1259,12 +1348,16 @@ inline void launch_wide_residual_write_and_dual_read_bf16(
     int D,
     float eps,
     int T,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    bool enable_pdl = false) {
     if (T <= 0 || D <= 0) return;
     const int tpb = ((D & 7) == 0 && D <= 3072) ? 384 : 256;
-    wide_residual_write_and_dual_read_rmsnorm_kernel<<<T, tpb, 0, stream>>>(
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    detail_misc_pdl::launch_pdl(
+        enable_pdl, dim3(static_cast<unsigned int>(T)), dim3(static_cast<unsigned int>(tpb)),
+        0u, stream, wide_residual_write_and_dual_read_rmsnorm_kernel,
         streams, update, extra_update, write_logit, retention_logit, max_forget,
-        read_logit_a, norm_w_a, Y_out_a, read_logit_b, norm_w_b, Y_out_b, D, eps, T);
+        read_logit_a, norm_w_a, Y_out_a, read_logit_b, norm_w_b, Y_out_b, D, eps, T, pdl_mode);
 }
 
 // ============================================================================
@@ -1848,6 +1941,162 @@ __global__ void draft_extract_mod256_pass2_kernel(
     cand_ids[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
 }
 
+// Wave 7B: Fused Half-Warp (16-lane) Half2 LOP3 W2-g64 Draft LM Head + Mod-256 Top-2 Pass-1!
+//   - Caches X_h (6 KB) & X_gsum (192 B) in SMEM once per CTA (0 repeated X DRAM loads!)
+//   - Maintains per-residue (b1, i1, b2, i2) directly in registers -> ZERO d_logits_ global write/read,
+//     ZERO separate pass1 kernel launch! Drop-in input to draft_extract_mod256_batch_pass2[_oov]_kernel!
+//   - Grid = dim3(32, 32) (1024 CTAs: x=res_grp 0..31, y=cta_blk 0..31), Block = 128 threads (8 half-warps).
+__global__ void __launch_bounds__(128, 4) gemv_w2_g64_draft_lm_head_mod256_h2_kernel(
+    const uint8_t* __restrict__ W_w2,     // [V, 768] (16 B per 64 weights = 1 uint4!)
+    const __half2* __restrict__ SM_g64,   // [V, 48] (.x = scale, .y = min_val)
+    const __half* __restrict__ X_h,       // [3072] FP16 (pre-scaled by 1/16)
+    const float* __restrict__ X_gsum,     // [48] precomputed FP32 group sums
+    float* __restrict__ tmp_v1,           // [32, 256]
+    int32_t* __restrict__ tmp_i1,         // [32, 256]
+    float* __restrict__ tmp_v2,           // [32, 256]
+    int32_t* __restrict__ tmp_i2,         // [32, 256]
+    int V,
+    int K) {
+
+    constexpr int GROUP_SIZE = 16;
+    const int tid = threadIdx.x;
+    const int grp = tid >> 4;             // 0..7
+    const int lane = tid & 15;            // 0..15
+    const int res = (blockIdx.x << 3) + grp; // 0..255 exact mod-256 residue!
+    const int cta_blk = blockIdx.y;          // 0..31
+
+    __shared__ alignas(16) uint4 s_xh_u4[384]; // 384 * 8 half = 3072 half (6144 B)
+    __shared__ float s_gsum[48];               // 192 B
+    const uint4* x8_g = reinterpret_cast<const uint4*>(X_h);
+    const int n_u4 = K >> 3;                   // 384 for K=3072
+    const int k_groups = K >> 6;               // 48 for K=3072
+    for (int i = tid; i < n_u4; i += 128) s_xh_u4[i] = ld_nc_u4(x8_g + i);
+    if (tid < k_groups) s_gsum[tid] = __ldg(X_gsum + tid);
+    __syncthreads();
+
+    const __half2 k1024 = __float2half2_rn(1024.0f);
+    const size_t w_stride = static_cast<size_t>(K >> 2);
+    const int safe_init = (res < V) ? res : 0;
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int32_t i1 = safe_init, i2 = safe_init;
+
+    for (int row = (cta_blk << 8) + res; row < V; row += 8192) {
+        const uint4* w_row = reinterpret_cast<const uint4*>(W_w2 + static_cast<size_t>(row) * w_stride);
+        const __half2* sm_row = SM_g64 + static_cast<size_t>(row) * k_groups;
+
+        float acc = 0.0f;
+        for (int g = lane; g < k_groups; g += GROUP_SIZE) {
+            const uint4 wp = ld_cs_u4(w_row + g);
+            const float2 sm = __half22float2(__ldg(sm_row + g));
+            const float sc16 = sm.x * 16.0f;
+            const float mn = sm.y;
+            const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+
+            __half2 bdot = __float2half2_rn(0.0f);
+            const uint4* xg = s_xh_u4 + g * 8;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word = words[w];
+                const uint4 xv0 = xg[w * 2];
+                const uint4 xv1 = xg[w * 2 + 1];
+
+                uint32_t r0 = ((word      ) & 0x00030003u) | 0x64006400u;
+                uint32_t r1 = ((word >>  2) & 0x00030003u) | 0x64006400u;
+                uint32_t r2 = ((word >>  4) & 0x00030003u) | 0x64006400u;
+                uint32_t r3 = ((word >>  6) & 0x00030003u) | 0x64006400u;
+                uint32_t r4 = ((word >>  8) & 0x00030003u) | 0x64006400u;
+                uint32_t r5 = ((word >> 10) & 0x00030003u) | 0x64006400u;
+                uint32_t r6 = ((word >> 12) & 0x00030003u) | 0x64006400u;
+                uint32_t r7 = ((word >> 14) & 0x00030003u) | 0x64006400u;
+
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r0), k1024), *reinterpret_cast<const __half2*>(&xv0.x), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r1), k1024), *reinterpret_cast<const __half2*>(&xv0.y), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r2), k1024), *reinterpret_cast<const __half2*>(&xv0.z), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r3), k1024), *reinterpret_cast<const __half2*>(&xv0.w), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r4), k1024), *reinterpret_cast<const __half2*>(&xv1.x), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r5), k1024), *reinterpret_cast<const __half2*>(&xv1.y), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r6), k1024), *reinterpret_cast<const __half2*>(&xv1.z), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r7), k1024), *reinterpret_cast<const __half2*>(&xv1.w), bdot);
+            }
+            float2 d2 = __half22float2(bdot);
+            acc = fmaf(d2.x + d2.y, sc16, fmaf(s_gsum[g], mn, acc));
+        }
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset, GROUP_SIZE);
+        }
+        if (lane == 0) {
+            if (acc > b1) { b2 = b1; i2 = i1; b1 = acc; i1 = row; }
+            else if (acc > b2) { b2 = acc; i2 = row; }
+        }
+    }
+    if (lane == 0) {
+        const int out_idx = (cta_blk << 8) + res;
+        tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
+        tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+    }
+}
+
+// Wave 7B: Mod-256 Pass 2 + Dynamic Context OOV Candidate Append (K_W2 shortlist top-k + K_OOV exact OOV tokens!)
+//   - Grid = (1, 1), Block = 256 threads. Writes K_W2 + K_OOV total candidates into cand_ids.
+//   - Empty OOV entries (-1) are passed through verbatim and skipped in 1 instruction by FP8 rescore (-INFINITY).
+template <int K_W2 = 64, int K_OOV = 64>
+__global__ void draft_extract_mod256_pass2_oov_kernel(
+    const float* __restrict__ tmp_v1,        // [32, 256]
+    const int32_t* __restrict__ tmp_i1,      // [32, 256]
+    const float* __restrict__ tmp_v2,        // [32, 256]
+    const int32_t* __restrict__ tmp_i2,      // [32, 256]
+    int32_t* __restrict__ cand_ids,          // [K_W2 + K_OOV]
+    const int32_t* __restrict__ row_to_vocab,// optional shortlist -> full vocab ID map
+    const int32_t* __restrict__ d_oov_toks) {// optional [K_OOV] disjoint OOV vocab IDs (-1 = empty)
+
+    static_assert(K_W2 > 0 && K_W2 <= 256 && K_OOV >= 0 && K_OOV <= 256, "Invalid K_W2/K_OOV");
+    const int tid = threadIdx.x;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int cta = 0; cta < 32; ++cta) {
+        const int idx = cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+
+    __shared__ float sv[512];
+    __shared__ int32_t si[512];
+    sv[2 * tid]     = b1;
+    si[2 * tid]     = i1;
+    sv[2 * tid + 1] = b2;
+    si[2 * tid + 1] = i2;
+    __syncthreads();
+
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int hi = lo | j;
+            const bool desc = ((lo & k) == 0);
+            const float vlo = sv[lo], vhi = sv[hi];
+            if (desc ? (vlo < vhi) : (vlo > vhi)) {
+                sv[lo] = vhi; sv[hi] = vlo;
+                const int t = si[lo]; si[lo] = si[hi]; si[hi] = t;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < K_W2) {
+        const int r = si[tid];
+        cand_ids[tid] = (row_to_vocab != nullptr) ? row_to_vocab[r] : r;
+    }
+    if constexpr (K_OOV > 0) {
+        if (tid < K_OOV) {
+            cand_ids[K_W2 + tid] = (d_oov_toks != nullptr) ? d_oov_toks[tid] : -1;
+        }
+    }
+}
+
 // Batched M-row Mod-256 Top-2 Pass 1: Grid = dim3(32, M), Block = 256 threads (1 launch for all M rows!)
 __global__ void draft_extract_mod256_batch_pass1_kernel(
     const float* __restrict__ draft_logits, // [M, stride_v]
@@ -1874,6 +2123,80 @@ __global__ void draft_extract_mod256_batch_pass1_kernel(
     const size_t out_idx = static_cast<size_t>(m) * 8192 + cta * 256 + tid;
     tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
     tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+}
+
+// Generalized Batched M-row Mod-256 Top-2 Pass 2 supporting NUM_BUCKETS in {32, 48}:
+//   - Pairs with `launch_gemm_w2_g64_lm_head_hmma_mod256_v10(..., num_buckets=48)` (192 CTAs = exact 4 CTAs/SM!)
+template <int K_OUT = 512, int NUM_BUCKETS = 32>
+__global__ void draft_extract_mod256_batch_pass2_nb_kernel(
+    const float* __restrict__ tmp_v1,   // [M, NUM_BUCKETS, 256]
+    const int32_t* __restrict__ tmp_i1, // [M, NUM_BUCKETS, 256]
+    const float* __restrict__ tmp_v2,   // [M, NUM_BUCKETS, 256]
+    const int32_t* __restrict__ tmp_i2, // [M, NUM_BUCKETS, 256]
+    int32_t* __restrict__ cand_ids,     // [M, K_OUT]
+    const int32_t* __restrict__ row_to_vocab = nullptr) {
+
+    static_assert(K_OUT > 0 && K_OUT <= 512, "K_OUT must be in 1..512");
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base_in = static_cast<size_t>(m) * (NUM_BUCKETS * 256);
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int cta = 0; cta < NUM_BUCKETS; ++cta) {
+        const size_t idx = base_in + cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+
+    int32_t* out_m = cand_ids + static_cast<size_t>(m) * K_OUT;
+    if constexpr (K_OUT == 512) {
+        out_m[2 * tid]     = (row_to_vocab != nullptr) ? row_to_vocab[i1] : i1;
+        out_m[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
+    } else {
+        __shared__ float sv[512];
+        __shared__ int32_t si[512];
+        sv[2 * tid]     = b1;
+        si[2 * tid]     = i1;
+        sv[2 * tid + 1] = b2;
+        si[2 * tid + 1] = i2;
+        __syncthreads();
+        for (int k = 2; k <= 512; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                int i = tid;
+                int ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) == 0);
+                    if ((asc && sv[i] < sv[ixj]) || (!asc && sv[i] > sv[ixj])) {
+                        float tv = sv[i]; sv[i] = sv[ixj]; sv[ixj] = tv;
+                        int ti = si[i]; si[i] = si[ixj]; si[ixj] = ti;
+                    }
+                }
+                i = tid + 256;
+                ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) == 0);
+                    if ((asc && sv[i] < sv[ixj]) || (!asc && sv[i] > sv[ixj])) {
+                        float tv = sv[i]; sv[i] = sv[ixj]; sv[ixj] = tv;
+                        int ti = si[i]; si[i] = si[ixj]; si[ixj] = ti;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < K_OUT) {
+            int id = si[tid];
+            out_m[tid] = (row_to_vocab != nullptr) ? row_to_vocab[id] : id;
+        }
+        if (tid + 256 < K_OUT) {
+            int id = si[tid + 256];
+            out_m[tid + 256] = (row_to_vocab != nullptr) ? row_to_vocab[id] : id;
+        }
+    }
 }
 
 // Batched M-row Mod-256 Top-2 Pass 2: Grid = dim3(1, M), Block = 256 threads.
@@ -3019,12 +3342,13 @@ struct DraftConfOut {
     float   prob;
 };
 
-// 1-CTA 256-thread Top-1 argmax + exact Top-512 softmax confidence for dynamic MTP-1..8 (< 5 us!)
+// 1-CTA 256-thread Top-1 argmax + exact Top-K (up to 512) softmax confidence (< 3 us!)
 __global__ void draft_top1_conf_kernel(
-    const int32_t* __restrict__ cand_ids,   // [512]
-    const float* __restrict__ cand_vals,    // [512] exact rescored logits
+    const int32_t* __restrict__ cand_ids,   // [num_cands] (<= 512)
+    const float* __restrict__ cand_vals,    // [num_cands] exact rescored logits
     int32_t* __restrict__ dst_tok,          // [1] optional device token target (e.g. d_token_ids_)
-    DraftConfOut* __restrict__ dst_out) {   // [1] writes {tok, p_top1}
+    DraftConfOut* __restrict__ dst_out,     // [1] writes {tok, p_top1}
+    int num_cands = 512) {
 
     const int tid = threadIdx.x; // 0..255
     const int warp = tid >> 5;
@@ -3038,10 +3362,10 @@ __global__ void draft_top1_conf_kernel(
 
     const int i0 = tid;
     const int i1 = tid + 256;
-    const float v0 = cand_vals[i0];
-    const float v1 = cand_vals[i1];
-    const int32_t id0 = cand_ids[i0];
-    const int32_t id1 = cand_ids[i1];
+    const float v0 = (i0 < num_cands) ? cand_vals[i0] : -INFINITY;
+    const float v1 = (i1 < num_cands) ? cand_vals[i1] : -INFINITY;
+    const int32_t id0 = (i0 < num_cands) ? cand_ids[i0] : 0x7FFFFFFF;
+    const int32_t id1 = (i1 < num_cands) ? cand_ids[i1] : 0x7FFFFFFF;
 
     float bv = v0;
     int32_t bid = id0;

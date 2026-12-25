@@ -229,3 +229,40 @@ Ported all three local fixes on top of upstream `andginja/spark.cu` `v9.0` (`895
 > **Unit tests**: `test_spec_tree` passed `4/4` (BIT-EXACT); upstream `test_suffix_automaton` has 1 pre-existing upstream assertion mismatch at line 79 (`d4.match_len == 4 && d4.len == 5`).
 
 Prebuilt binary & reproducible launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v9-DGX-Spark).
+
+
+---
+
+## `spark.cu v10.0.2` Port, Tier-1 CJK Bug Fix & 3-Way A/B (`GB10 sm_121a`)
+
+Ported and fixed on top of upstream `andginja/spark.cu` `v10.0.2` (`dd84c5de4e`, including PR `#6` image prefix cache) in [`patches/spark_cu_v10_visfix_cjk_tier1_multiimg.patch`](../patches/spark_cu_v10_visfix_cjk_tier1_multiimg.patch):
+
+1. **Pixtral Vision `INTER_CUBIC` resize** (`src/image_decode.hpp`): upstream `v10.0.2` already includes expanded `prompt_tokens` and HTTP `500` / SSE error propagation.
+2. **Multi-image `65,536`-token limit** (`src/model.hpp`, `src/model.cu`).
+3. **`FR-Spec 32K` Tier-1 CJK / Symbol / Emoji integration** (`src/main.cpp`): `Tier0=32768`, `Tier1-Latin+CJK+Emoji=63488`, `Band0=156125` (`0.000` trunk KL, automatic full-262K fallback for Japanese/Korean/Cyrillic/Arabic).
+4. **Fixed missing `slot_use_latin_tier_` propagation in stochastic & batched draft heads** (`src/model.hpp`, `src/model.cu`): `emit_draft_head_sample_on_stream`, `emit_draft_head_bushy_tree5_on_stream`, and `emit_draft_head_batch_on_stream` previously ignored `slot_use_latin_tier_` and scanned only ASCII `32K` Tier-0, starving CJK stochastic/batched drafting (`conc_4_zh` recovered from `93.66 → 139.33 agg tok/s`, **`+48.8%`**).
+
+> **Advisory — DO NOT enable `--w1-bitplane-inplace`**: in our testing on `v10.0.2`, in-place W1 unpack/repack during prefill corrupted weights (garbled OCR output and hallucinated Japanese output). Production keeps default `inp=0`.
+
+- **Binary**: `spark-cu-v10-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `14,972,888` B, SHA-256 `80c39b40cfcade716f767a94093ec9b461074fa13d33f644f760e5eac241787c`)
+- **Config**: `NemoChonk-Nano-95B-A7B-Heretic` + `--preset v10-crown --mtp 4 --batch-mtp 2 --batch-mtp-max-b 8` + [`eagle3_v7_heretic_zhtw_oc.safetensors`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-EAGLE3-3Tap-zhTW) (`0` extra quant files)
+
+| Benchmark (1× DGX Spark `GB10`) | `v9-lossless` (Run 4) | `v10-lossless` (Run 8) | **`v10-crown` (Run 9)** | vs `v9.0` |
+|---|---:|---:|---:|---:|
+| **Tech2Wild C1 Median** | `115.63 tok/s` | `131.40 tok/s` | **`135.74 tok/s`** | **`+17.4%`** |
+| Tech2Wild C1 Agg | `103.53 tok/s` | `113.27 tok/s` | **`119.64 tok/s`** | **`+15.6%`** |
+| `en_code_t0` | `93.60 tok/s` | `106.89 tok/s` | **`114.73 tok/s`** | **`+22.6%`** |
+| `openclaw_zh_emoji_t1` | `78.70 tok/s` | `82.78 tok/s` | **`89.11 tok/s`** | **`+13.2%`** |
+| `zh_code_t1` | `85.58 tok/s` | `89.60 tok/s` | **`96.19 tok/s`** | **`+12.4%`** |
+| `zh_prose_high_t0` | `79.13 tok/s` | **`91.69 tok/s`** | `88.48 tok/s` | **`+11.8%`** |
+| `zh_prose_low_t0` | **`103.21 tok/s`** | `91.12 tok/s` | `95.73 tok/s` | `-7.2%` |
+| `ja_fallback_t0` | `69.94 tok/s` | `72.09 tok/s` | **`72.12 tok/s`** | `+3.1%` |
+| `conc_4_zh` (4-stream agg) | `131.51 agg` | `137.63 agg` | **`139.33 agg`** | **`+5.9%`** |
+| Cold / Warm 8K Prefill | `1,398` / `56.4 ms` | `1,415` / `53.7 ms` | **`1,424` / `53.2 ms`** | Warm `-5.7%` |
+| **PR `#6` Image Prefix Cache** | N/A | **`397/505` tok** | **`397/505` tok** | **Verified** |
+| **Pixtral Vision OCR (`fp8=1`)** | 3/4 (trunc) | **`4/4` PASS (`oc 2.56s`)** | **`4/4` PASS (`oc 2.10s`)** | **`-39%` OC** |
+| Post-vision Decode | `75.13 tok/s` | `92.05 tok/s` | **`95.46 tok/s`** | **`+27.1%`** |
+| Tool Calling / Uncensored | PASS / PASS | PASS / PASS | **PASS / PASS** | Parity |
+| `MemAvailable` (bench) | **`47.4–47.8 GiB`** | `25.0–25.6 GiB` | `25.1–25.6 GiB` | Safe |
+
+Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v10-DGX-Spark`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v10-DGX-Spark).

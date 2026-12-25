@@ -2754,7 +2754,8 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     float* __restrict__ scores_out,            // [T, score_stride]
     int pos_start,
     int score_stride,
-    int T) {
+    int T,
+    const int32_t* __restrict__ page_table = nullptr) {
 
     const int s0 = blockIdx.x * 64;
     const int t0 = blockIdx.y * 16;
@@ -2784,12 +2785,19 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     }
 
     const int max_s = pos_start + last_t + 1;
+    // Paged KV: resolve each logical key position to its physical pool slot before the coalesced load.
+    auto phys_of = [&](int gs) -> int {
+        return (page_table == nullptr)
+            ? gs
+            : static_cast<int>((page_table[gs >> 6] << 6) | (gs & 63));
+    };
     for (int idx = tid; idx < 64 * 8; idx += 128) {
         int ls = idx >> 3;
         int c  = (idx & 7) << 4;
         int gs = s0 + ls;
+        int ps = (gs < max_s) ? phys_of(gs) : 0;
         uint4 kv = (gs < max_s)
-            ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(gs) * 128 + c))
+            ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(ps) * 128 + c))
             : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sK[ls][c]) = kv;
     }
@@ -2800,7 +2808,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     } else {
         int ls = tid - 64;
         int gs = s0 + ls;
-        sKs[ls] = (gs < max_s) ? k_cache_scale[gs] : 0.0f;
+        sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
     }
     __syncthreads();
 
@@ -2840,13 +2848,17 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             const int c1 = c0 + 1;
             const int gs0 = s0 + c0;
             const int gs1 = s0 + c1;
+            // gs < score_stride matches the scalar kernel's in_stride guard: causal writes are
+            // in-bounds today (gs <= cur_end - 1 < score_stride), but never trust that invariant.
+            const bool in0 = (gs0 < score_stride);
+            const bool in1 = (gs1 < score_stride);
             if (gt0 < T) {
-                if (gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
-                if (gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
+                if (in1 && gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
             }
             if (gt1 < T) {
-                if (gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
-                if (gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
+                if (in1 && gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
             }
         }
     }

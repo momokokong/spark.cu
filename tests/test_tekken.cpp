@@ -309,6 +309,34 @@ int main(int argc, char** argv) {
         std::string mm_dec = tok.decode(mm_prompt.tokens, false);
         CHECK(mm_dec == "<s>[INST]Before [IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END] after[/INST]");
 
+        // mistral-common image ordering: a single trailing image moves before the text (user messages only)
+        {
+            const std::string grid = "[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]";
+            auto render = [&](const std::string& role, std::vector<size_t> offsets) {
+                ChatMessage m;
+                m.role = role;
+                m.content = "Describe";
+                for (size_t off : offsets) {
+                    ImageAttachment im = img1;
+                    im.text_char_offset = off;
+                    m.images.push_back(im);
+                }
+                ChatFormatOptions o;
+                o.reasoning_effort = "";
+                auto f = tok.format_chat_v15_multimodal({m}, o);
+                for (const auto& sp : f.image_spans) {
+                    if (f.tokens[sp.token_start] != tok.special().img) return std::string("bad span");
+                }
+                return tok.decode(f.tokens);
+            };
+            const size_t end = std::string("Describe").size();
+            CHECK(render("user", {end}) == "<s>[INST]" + grid + "Describe[/INST]");
+            CHECK(render("user", {0}) == render("user", {end}));
+            CHECK(render("user", {4}) == "<s>[INST]Desc" + grid + "ribe[/INST]");
+            CHECK(render("user", {end, end}) == "<s>[INST]Describe" + grid + grid + "[/INST]");
+            CHECK(render("tool", {end}).find("Describe" + grid) != std::string::npos);
+        }
+
         // ToolCallStreamParser: explicit [CALL_ID], legacy JSON array, no-arg call, OpenAI & Anthropic delta JSON
         {
             std::vector<int32_t> seq_cid;

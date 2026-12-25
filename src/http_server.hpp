@@ -51,11 +51,11 @@ struct GenerationStats {
     int32_t mtp_accepted         = 0;
     double prefill_ms            = 0.0;
     double decode_ms             = 0.0;
-    std::string finish_reason    = "stop"; // "stop", "length", "tool_calls"
+    std::string finish_reason    = "stop"; // "stop", "length", "tool_calls", "error"
+    std::string error;                     // non-empty => generation failed before/while producing tokens
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
-    std::string error;
 };
 
 // Callback invoked by engine for each generated token ID.
@@ -90,11 +90,20 @@ struct HttpServerConfig {
     size_t max_body_bytes = 16u * 1024u * 1024u;
 };
 
+struct KvPoolMetrics {
+    int64_t kv_pool_used_tokens = 0;
+    int64_t kv_pool_total_tokens = 0;
+    int64_t prefix_cache_entries = 0;
+};
+
+using KvMetricsFn = std::function<KvPoolMetrics()>;
+
 struct MetricsSnapshot {
     uint64_t active_requests = 0;
     uint64_t waiting_requests = 0;
     uint64_t total_requests = 0;
     uint64_t total_prompt_tokens = 0;
+    uint64_t total_cached_prefix_tokens = 0;
     uint64_t total_completion_tokens = 0;
     uint64_t total_mtp_proposed = 0;
     uint64_t total_mtp_accepted = 0;
@@ -104,6 +113,9 @@ struct MetricsSnapshot {
     double avg_prefill_tok_s = 0.0;
     double mtp_acceptance_rate = 0.0;
     double uptime_seconds = 0.0;
+    int64_t kv_pool_used_tokens = 0;
+    int64_t kv_pool_total_tokens = 0;
+    int64_t prefix_cache_entries = 0;
 };
 
 // Zero-dependency POSIX HTTP/1.1 + SSE server for OpenAI & Anthropic APIs.
@@ -126,6 +138,9 @@ public:
 
     // Optionally attach/detach an IRequestScheduler (e.g. ContinuousBatchScheduler) after construction.
     void set_scheduler(IRequestScheduler* scheduler) { scheduler_ = scheduler; }
+
+    // Optionally attach thread-safe KV pool / prefix cache telemetry for /metrics.
+    void set_kv_metrics_fn(KvMetricsFn fn) { kv_metrics_fn_ = std::move(fn); }
 
     // Bind & start background accept thread. Returns bound port (>0) or -1 on error.
     // Supports cfg.port == 0 for OS-assigned ephemeral port.
@@ -162,6 +177,7 @@ private:
     const TekkenTokenizer& tokenizer_;
     GenerateFn generate_fn_;
     IRequestScheduler* scheduler_ = nullptr;
+    KvMetricsFn kv_metrics_fn_;
 
     int listen_fd_ = -1;
     int bound_port_ = -1;
@@ -181,6 +197,7 @@ private:
     std::atomic<uint64_t> active_requests_{0};
     uint64_t total_requests_ = 0;
     uint64_t total_prompt_tokens_ = 0;
+    uint64_t total_cached_prefix_tokens_ = 0;
     uint64_t total_completion_tokens_ = 0;
     uint64_t total_mtp_proposed_ = 0;
     uint64_t total_mtp_accepted_ = 0;

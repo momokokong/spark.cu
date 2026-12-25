@@ -885,7 +885,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gemv_wht16_nvfp4_f16(
     const __half* __restrict__ X_wht_h,  // [M, K] WHT-16 prescaled FP16
     OutT* __restrict__ Y,                // [M, N]
     int N,
-    int K) {
+    int K,
+    bool l2_persist = false) {
 
     constexpr int GROUPS_PER_CTA = THREADS_PER_BLOCK / GROUP_SIZE;
     const int grp      = threadIdx.x / GROUP_SIZE;
@@ -918,7 +919,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gemv_wht16_nvfp4_f16(
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
     }
 
-    const uint64_t l2_pol = mxfp4_l2_evict_policy();
+    const uint64_t l2_pol = l2_persist ? mxfp4_l2_persist_policy() : mxfp4_l2_evict_policy();
 
     // Main loop: 32 elements (2 NVFP4 block-16s = 1 uint4 nibbles + 1 uint16 scales) per iter
     for (int blk = lane; blk < k_blk32; blk += GROUP_SIZE) {
@@ -1188,7 +1189,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, (M <= 2 ? 4 : 2)) k_gemv_wh
     const __nv_bfloat16* __restrict__ X_bf16, // [M, K] raw BF16!
     OutT* __restrict__ Y,                // [M, N]
     int N,
-    int K) {
+    int K,
+    bool l2_persist = false) {
 
     extern __shared__ uint4 sX_u4[];
     wht16_load_x_to_smem_f16<THREADS_PER_BLOCK>(X_bf16, sX_u4, M, K, combined_wht_scale);
@@ -1204,7 +1206,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, (M <= 2 ? 4 : 2)) k_gemv_wh
     const int k_oct    = K >> 3;
     const int k_blk16  = K >> 4;
     const int k_blk32  = K >> 5;
-    const uint64_t l2_pol = mxfp4_l2_evict_policy();
+    const uint64_t l2_pol = l2_persist ? mxfp4_l2_persist_policy() : mxfp4_l2_evict_policy();
 
     const uint4*    w_rows[ROW_TILE];
     const uint16_t* s_rows[ROW_TILE];
@@ -1675,7 +1677,8 @@ inline void launch_linear_wht16_nvfp4_gemv(
     bool apply_clamped_relu2 = false,
     cudaStream_t stream = 0,
     bool reuse_x = false,
-    float x_prescale = kWht16DefaultXPrescale) {
+    float x_prescale = kWht16DefaultXPrescale,
+    bool l2_persist = false) {
 
     if (M <= 0 || W.N <= 0 || W.K <= 0 || (W.K & 15) != 0) return;
 
@@ -1701,32 +1704,32 @@ inline void launch_linear_wht16_nvfp4_gemv(
             if (use_g8) {
                 if (use_rt2) {
                     const int grid = (N + (TPB / 8) * 2 - 1) / ((TPB / 8) * 2);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 8, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 8, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 8, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 8, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 } else {
                     const int grid = (N + (TPB / 8) - 1) / (TPB / 8);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 8, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 8, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 8, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 8, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 }
             } else if (use_g16) {
                 if (use_rt2) {
                     const int grid = (N + (TPB / 16) * 2 - 1) / ((TPB / 16) * 2);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 16, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 16, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 16, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 16, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 } else {
                     const int grid = (N + (TPB / 16) - 1) / (TPB / 16);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 16, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 16, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 16, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 16, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 }
             } else {
                 if (use_rt2) {
                     const int grid = (N + (TPB / 32) * 2 - 1) / ((TPB / 32) * 2);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 32, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 32, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 32, 2, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 32, 2, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 } else {
                     const int grid = (N + (TPB / 32) - 1) / (TPB / 32);
-                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 32, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
-                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 32, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K);
+                    if (!apply_clamped_relu2) k_gemv_wht16_nvfp4_fused_smem<MT, 32, 1, TPB, OutT, false><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
+                    else                      k_gemv_wht16_nvfp4_fused_smem<MT, 32, 1, TPB, OutT, true><<<grid, TPB, smem, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, wht_scale, X_bf16, Y, N, K, l2_persist);
                 }
             }
         };
@@ -1747,43 +1750,43 @@ inline void launch_linear_wht16_nvfp4_gemv(
             if (use_rt2) {
                 const int grid = (N + (TPB / 8) * 2 - 1) / ((TPB / 8) * 2);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 8, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 8, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 8, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 8, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             } else {
                 const int grid = (N + (TPB / 8) - 1) / (TPB / 8);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 8, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 8, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 8, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 8, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             }
         } else if (use_g16) {
             if (use_rt2) {
                 const int grid = (N + (TPB / 16) * 2 - 1) / ((TPB / 16) * 2);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 16, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 16, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 16, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 16, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             } else {
                 const int grid = (N + (TPB / 16) - 1) / (TPB / 16);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 16, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 16, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 16, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 16, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             }
         } else {
             if (use_rt2) {
                 const int grid = (N + (TPB / 32) * 2 - 1) / ((TPB / 32) * 2);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 32, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 32, 2, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 32, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 32, 2, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             } else {
                 const int grid = (N + (TPB / 32) - 1) / (TPB / 32);
                 if (!apply_clamped_relu2)
-                    k_gemv_wht16_nvfp4_f16<MT, 32, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 32, 1, TPB, OutT, false><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
                 else
-                    k_gemv_wht16_nvfp4_f16<MT, 32, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K);
+                    k_gemv_wht16_nvfp4_f16<MT, 32, 1, TPB, OutT, true><<<grid, TPB, 0, stream>>>(W.w_e2m1, W.s_ue4m3, eff_gscale, xc, yc, N, K, l2_persist);
             }
         }
     };
@@ -2210,10 +2213,11 @@ inline void launch_linear_wht16_nvfp4(
     bool apply_clamped_relu2 = false,
     cudaStream_t stream = 0,
     bool reuse_x = false,
-    float x_prescale = kWht16DefaultXPrescale) {
+    float x_prescale = kWht16DefaultXPrescale,
+    bool l2_persist = false) {
     if (M <= 6) {
         launch_linear_wht16_nvfp4_gemv<OutT>(
-            W, X_bf16, X_wht_h, Y, M, apply_clamped_relu2, stream, reuse_x, x_prescale);
+            W, X_bf16, X_wht_h, Y, M, apply_clamped_relu2, stream, reuse_x, x_prescale, l2_persist);
     } else {
         launch_linear_wht16_nvfp4_hmma<OutT>(
             W, X_bf16, X_wht_h, Y, M, apply_clamped_relu2, stream, reuse_x, x_prescale);

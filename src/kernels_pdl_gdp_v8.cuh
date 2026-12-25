@@ -1471,7 +1471,8 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong(
     bool                 enable_pdl = true,
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
-    int                  ab_stride = 96)
+    int                  ab_stride = 96,
+    bool                 skip_onorm_gated = false)
 {
     if (T <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -1532,6 +1533,7 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong(
             y_out, cache_val, T, packed_parents, branch_lut, qkvz_stride, ab_stride, pdl_mode);
     }
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
 
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
@@ -1566,7 +1568,8 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_batch(
     bool                        enable_pdl = true,
     cudaStream_t                stream = nullptr,
     int                         qkvz_stride = 18432,
-    int                         ab_stride = 96)
+    int                         ab_stride = 96,
+    bool                        skip_onorm_gated = false)
 {
     if (B <= 0 || T_per_seq <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -1589,6 +1592,7 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_batch(
             y_out, d_slot_caches, T_per_seq, qkvz_stride, ab_stride, pdl_mode);
     }
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
 
     const int T_total = B * T_per_seq;
     return launch_pdl(enable_pdl,
@@ -2846,7 +2850,9 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v8(
     uint32_t* __restrict__       d_ssq_ready,
     float* __restrict__          d_ssq_buf0,
     float* __restrict__          d_ssq_buf1,
-    uint32_t ring_mask)
+    uint32_t ring_mask,
+    uint32_t snap_at_tok = 0u,
+    __half* __restrict__         d_S_snap_out = nullptr)
 {
     using namespace detail_v8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -3216,6 +3222,20 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v8(
             }
         }
 
+        // Wave 5C: In-Flight Mid-Chunk FP16 RNE State Snapshot (0.05 ms overhead, ZERO trunk split!)
+        if (d_S_snap_out != nullptr && (t0 + valid) == snap_at_tok) {
+            __half* s_snap_head = d_S_snap_out + static_cast<uint64_t>(h) * (DV * DK);
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                const uint32_t kr0 = k_base_w + ks * 16u + gid;
+                const uint32_t kr1 = kr0 + 8u;
+                s_snap_head[static_cast<uint64_t>(dv_a) * DK + kr0] = __float2half_rn(fminf(fmaxf(s0[ks], -65504.0f), 65504.0f));
+                s_snap_head[static_cast<uint64_t>(dv_b) * DK + kr0] = __float2half_rn(fminf(fmaxf(s1[ks], -65504.0f), 65504.0f));
+                s_snap_head[static_cast<uint64_t>(dv_a) * DK + kr1] = __float2half_rn(fminf(fmaxf(s2[ks], -65504.0f), 65504.0f));
+                s_snap_head[static_cast<uint64_t>(dv_b) * DK + kr1] = __float2half_rn(fminf(fmaxf(s3[ks], -65504.0f), 65504.0f));
+            }
+        }
+
         if (has_next) {
             __syncthreads();
             const uint32_t ns = (c + 1u) & ring_mask;
@@ -3318,13 +3338,16 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_rec_v8(
     uint32_t prev_sub_t0,
     uint32_t prev_sub_T,
     uint32_t qkvz_stride,
-    uint32_t pdl_mode)
+    uint32_t pdl_mode,
+    uint32_t snap_at_tok = 0u,
+    __half* __restrict__ d_S_snap_out = nullptr)
 {
     pdl_wait_if(pdl_mode);
     dev_gdp_wy_rec_v8(blockIdx.x, d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
                       qkvz, o_norm_w, d_Z, d_ssq_prev, d_ssq_cur, S_state, y_out,
                       T, sub_t0, n_chunks_sub, prev_sub_t0, prev_sub_T, qkvz_stride, pdl_mode,
-                      nullptr, nullptr, nullptr, nullptr, nullptr, 0xffffffffu);
+                      nullptr, nullptr, nullptr, nullptr, nullptr, 0xffffffffu,
+                      snap_at_tok, d_S_snap_out);
 }
 
 // 96-CTA (dim3(4, 24), 256t) Single-Kernel Persistent L2-Ring WY GDP Prefill!
@@ -3359,7 +3382,9 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_ring_96cta_v8(
     uint32_t total_chunks,
     uint32_t qkvz_stride,
     uint32_t ab_stride,
-    uint32_t pdl_mode)
+    uint32_t pdl_mode,
+    uint32_t snap_at_tok = 0u,
+    __half* __restrict__ d_S_snap_out = nullptr)
 {
     pdl_wait_if(pdl_mode);
     if ((blockIdx.x & 1u) == 0u) {
@@ -3376,7 +3401,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_ring_96cta_v8(
             d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
             qkvz, o_norm_w, d_Z, d_ssq_buf0, d_ssq_buf0, S_state, y_out,
             T, 0u, total_chunks, 0u, 0u, qkvz_stride, pdl_mode,
-            d_ready, d_done, d_ssq_ready, d_ssq_buf0, d_ssq_buf1, 3u);
+            d_ready, d_done, d_ssq_ready, d_ssq_buf0, d_ssq_buf1, 3u,
+            snap_at_tok, d_S_snap_out);
     }
 }
 
@@ -3401,7 +3427,11 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
     uint32_t* __restrict__ d_flags,
     uint32_t n_flags,
     const uint8_t* __restrict__ discard_ptr,
-    size_t discard_lines)
+    size_t discard_lines,
+    uint32_t snap_at_tok = 0u,
+    __nv_bfloat16* __restrict__ conv_q_snap = nullptr,
+    __nv_bfloat16* __restrict__ conv_k_snap = nullptr,
+    __nv_bfloat16* __restrict__ conv_v_snap = nullptr)
 {
     using namespace detail_v8;
     constexpr uint32_t V_dim = H_HEADS * DV; // 1536
@@ -3414,30 +3444,46 @@ __global__ void __launch_bounds__(256) k_gdp_wy_finish_v8(
         // Total channels = 3072 (Q) + 9216 (K) + 4608 (V) = 16896 BF16 = 2112 uint4s (8 BF16 each)
         const uint32_t idx4 = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx4 < 2112u) {
-            #pragma unroll
-            for (uint32_t s = 0u; s < 3u; ++s) {
-                const uint64_t row_off = static_cast<uint64_t>(T - 3u + s) * qkvz_stride;
-                if (idx4 < 384u) {
-                    // Q: 24 heads x 16 uint4s
-                    const uint32_t h    = idx4 >> 4;
-                    const uint32_t off4 = idx4 & 15u;
-                    const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + h * 128u) + off4);
-                    reinterpret_cast<uint4*>(conv_q_out + (h * 3u + s) * 128u)[off4] = v;
-                } else if (idx4 < 1536u) {
-                    // K: 24 heads x 48 uint4s (1152 uint4s)
-                    const uint32_t k4   = idx4 - 384u;
-                    const uint32_t h    = k4 / 48u;
-                    const uint32_t off4 = k4 - h * 48u;
-                    const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 3072u + h * 384u) + off4);
-                    reinterpret_cast<uint4*>(conv_k_out + (h * 3u + s) * 384u)[off4] = v;
-                } else {
-                    // V: 24 heads x 24 uint4s (576 uint4s)
-                    const uint32_t v4   = idx4 - 1536u;
-                    const uint32_t h    = v4 / 24u;
-                    const uint32_t off4 = v4 - h * 24u;
-                    const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 12288u + h * 192u) + off4);
-                    reinterpret_cast<uint4*>(conv_v_out + (h * 3u + s) * 192u)[off4] = v;
+            auto copy_conv_at = [&](uint32_t end_tok,
+                                    __nv_bfloat16* cq,
+                                    __nv_bfloat16* ck,
+                                    __nv_bfloat16* cv) {
+                #pragma unroll
+                for (uint32_t s = 0u; s < 3u; ++s) {
+                    const uint64_t row_off = static_cast<uint64_t>(end_tok - 3u + s) * qkvz_stride;
+                    if (idx4 < 384u) {
+                        if (cq != nullptr) {
+                            const uint32_t h    = idx4 >> 4;
+                            const uint32_t off4 = idx4 & 15u;
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + h * 128u) + off4);
+                            reinterpret_cast<uint4*>(cq + (h * 3u + s) * 128u)[off4] = v;
+                        }
+                    } else if (idx4 < 1536u) {
+                        if (ck != nullptr) {
+                            const uint32_t k4   = idx4 - 384u;
+                            const uint32_t h    = k4 / 48u;
+                            const uint32_t off4 = k4 - h * 48u;
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 3072u + h * 384u) + off4);
+                            reinterpret_cast<uint4*>(ck + (h * 3u + s) * 384u)[off4] = v;
+                        }
+                    } else {
+                        if (cv != nullptr) {
+                            const uint32_t v4   = idx4 - 1536u;
+                            const uint32_t h    = v4 / 24u;
+                            const uint32_t off4 = v4 - h * 24u;
+                            const uint4 v = ld_coh_u4(reinterpret_cast<const uint4*>(qkvz + row_off + 12288u + h * 192u) + off4);
+                            reinterpret_cast<uint4*>(cv + (h * 3u + s) * 192u)[off4] = v;
+                        }
+                    }
                 }
+            };
+
+            copy_conv_at(T, conv_q_out, conv_k_out, conv_v_out);
+
+            // Wave 5C: In-Flight Mid-Chunk Conv State Snapshot at exact `snap_at_tok` (0 extra launches!)
+            if (snap_at_tok >= 3u && snap_at_tok <= T &&
+                (conv_q_snap != nullptr || conv_k_snap != nullptr || conv_v_snap != nullptr)) {
+                copy_conv_at(snap_at_tok, conv_q_snap, conv_k_snap, conv_v_snap);
             }
         }
     } else {
@@ -3571,7 +3617,12 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     bool                 enable_pdl = true,
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
-    int                  ab_stride = 96)
+    int                  ab_stride = 96,
+    int                  snap_at_tok = -1,
+    __half*              d_S_snap_out = nullptr,
+    __nv_bfloat16*       d_conv_q_snap = nullptr,
+    __nv_bfloat16*       d_conv_k_snap = nullptr,
+    __nv_bfloat16*       d_conv_v_snap = nullptr)
 {
     using namespace detail_v8;
     using namespace detail_wy_v8;
@@ -3657,6 +3708,8 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
     float*    d_G    = reinterpret_cast<float*>(ptr);
 
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const uint32_t u_snap_tok = (snap_at_tok > 0 && snap_at_tok <= T) ? static_cast<uint32_t>(snap_at_tok) : 0u;
+    __half* const  eff_S_snap = (u_snap_tok > 0u) ? d_S_snap_out : nullptr;
     uint32_t last_sub_t0 = 0u;
     uint32_t last_sub_T  = 0u;
     const float* d_ssq_last = d_ssq[0];
@@ -3676,7 +3729,7 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
             d_ready, d_done, d_ssq_ready,
             uT, total_chunks,
             static_cast<uint32_t>(qkvz_stride), static_cast<uint32_t>(ab_stride),
-            pdl_mode);
+            pdl_mode, u_snap_tok, eff_S_snap);
         if (err != cudaSuccess) return err;
 
         last_sub_t0 = (total_chunks - 1u) * CHUNK_T;
@@ -3711,7 +3764,8 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
                 d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
                 qkvz, o_norm_w, d_Z, d_ssq_prev, d_ssq_cur, S_state, y_out,
                 uT, sub_t0, n_chunks_sub, prev_t0, prev_T,
-                static_cast<uint32_t>(qkvz_stride), pdl_mode);
+                static_cast<uint32_t>(qkvz_stride), pdl_mode,
+                u_snap_tok, eff_S_snap);
             if (err != cudaSuccess) return err;
 
             prev_t0 = sub_t0;
@@ -3733,7 +3787,8 @@ inline cudaError_t launch_gdp_prefill_96cta_wy(
         conv_q, conv_k, conv_v, y_out,
         uT, last_sub_t0, last_sub_T,
         static_cast<uint32_t>(qkvz_stride), conv_blocks, pdl_mode,
-        use_ring ? d_flags : nullptr, n_flags, slots_base, n_lines);
+        use_ring ? d_flags : nullptr, n_flags, slots_base, n_lines,
+        u_snap_tok, d_conv_q_snap, d_conv_k_snap, d_conv_v_snap);
 }
 
 // ============================================================================
@@ -4743,7 +4798,8 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_fp8s(
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
-    bool                 fuse_onorm_gated = false)
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
 {
     if (T <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -4802,6 +4858,7 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_fp8s(
     else if ( is_tree && !has_cache) err = dispatch(std::true_type{},  std::false_type{}, std::false_type{});
     else                             err = dispatch(std::true_type{},  std::true_type{},  std::false_type{});
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
 
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
@@ -4910,7 +4967,8 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask(
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
-    bool                 fuse_onorm_gated = false)
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
 {
     (void)d_packed_anc_masks;
     if (T <= 0) return cudaSuccess;
@@ -4956,6 +5014,7 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask(
     }
     cudaError_t err = has_cache ? run(std::true_type{}, std::false_type{}) : run(std::false_type{}, std::false_type{});
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
         dim3(128u), 0u, stream,
@@ -4991,7 +5050,8 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask_fp8s(
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
-    bool                 fuse_onorm_gated = false)
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
 {
     (void)d_packed_anc_masks;
     if (T <= 0) return cudaSuccess;
@@ -5036,6 +5096,7 @@ inline cudaError_t launch_gdp_decode_48cta_tree_devmask_fp8s(
     }
     cudaError_t err = has_cache ? run(std::true_type{}, std::false_type{}) : run(std::false_type{}, std::false_type{});
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
         dim3(128u), 0u, stream,
@@ -5973,7 +6034,8 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_batch_fp8s(
     bool                        enable_pdl = true,
     cudaStream_t                stream = nullptr,
     int                         qkvz_stride = 18432,
-    int                         ab_stride = 96)
+    int                         ab_stride = 96,
+    bool                        skip_onorm_gated = false)
 {
     if (B <= 0 || T_per_seq <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -5996,6 +6058,7 @@ inline cudaError_t launch_gdp_decode_48cta_pingpong_batch_fp8s(
             y_out, d_slot_caches, T_per_seq, qkvz_stride, ab_stride, pdl_mode);
     }
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
     const int M = B * T_per_seq;
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((M + 3) >> 2)),

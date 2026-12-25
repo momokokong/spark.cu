@@ -2635,6 +2635,11 @@ FormattedChatPrompt TekkenTokenizer::format_chat_v15_multimodal(
             size_t clamped = (raw_off == std::string::npos) ? 0u : std::min(raw_off, msg.content.size());
             order.push_back(ImgOrder{clamped, i});
         }
+        // Match mistral-common `_maybe_put_image_first`: in a user message, a single image that follows
+        // all the text is placed before it. Any other interleaving keeps the client order.
+        if (msg.role == "user" && order.size() == 1 && order[0].off == msg.content.size()) {
+            order[0].off = 0;
+        }
         std::stable_sort(order.begin(), order.end(), [](const ImgOrder& a, const ImgOrder& b) {
             return a.off < b.off;
         });

@@ -1,0 +1,37 @@
+name: CPU Host CI & Hygiene
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host-build-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for accidental large files (>5 MB)
+        run: |
+          large=$(find . -path './.git' -prune -o -type f -size +5M -print)
+          if [ -n "$large" ]; then
+            echo "ERROR: Large binary/model files must not be committed to git:"
+            echo "$large"
+            exit 1
+          fi
+
+      - name: Build CPU host targets (make host)
+        run: |
+          make -j$(nproc) host
+
+      - name: Run CPU unit tests
+        run: |
+          ./build/test_suffix_automaton
+
+      - name: Verify Python benchmark/tool syntax
+        run: |
+          python3 -m py_compile benchmarks/*.py tools/*.py

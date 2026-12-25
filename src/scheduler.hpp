@@ -38,7 +38,7 @@ struct SlotDescriptor {
 struct PrefillResult {
     int32_t first_token = -1;              // first sampled token from prefill logits
     int32_t cached_prefix_tokens = 0;      // prefix-cache tokens reused
-    int32_t effective_prompt_tokens = 0;   // expanded prompt length after multimodal [IMG] grid expansion (0 => use prompt_ids.size())
+    int32_t prompt_tokens = 0;             // tokens written to KV after [IMG] expansion (0 = prompt_ids.size())
     double prefill_ms = 0.0;               // backend-measured prefill time (scheduler falls back to wall time if <= 0)
     bool ok = true;
     std::string error;
@@ -142,6 +142,13 @@ struct SchedulerConfig {
     int32_t prefill_token_budget_per_tick = kDefaultPrefillChunkTokens; // max prefill tokens between decode steps
     double srpt_aging_tokens_per_sec = 4096.0; // prevents starvation of 32K/128K prompts
     bool pin_pcore = true; // pin scheduler thread to dedicated Grace Cortex-X925 P-core (zero-op on macOS)
+
+    // V10 Wave 2B-2: Adaptive sliding-window burst coalescer for short generative prompts (<= 2048 tok, max_tokens > 1).
+    // Eliminates solo Request-#0 prefill_slot() serialization on C4/C8/C16/C32 bursts while adding 0.00 ms
+    // to long prompts (> 2048 tok, e.g. Cold/Warm 8K) and max_tokens == 1 requests. Set max_us <= 0 to disable.
+    int32_t burst_coalesce_probe_us = 1200; // initial probe from cold idle (catches 2nd arrival of concurrent burst)
+    int32_t burst_coalesce_gap_us   = 1500; // quiet-gap sliding debounce once >= 2 waiting or recent multi-batch
+    int32_t burst_coalesce_max_us   = 8000; // hard ceiling on total coalescing wait per wave
 };
 
 struct ScheduledRequest {
@@ -163,6 +170,7 @@ struct SchedulerStats {
     uint64_t total_admitted = 0;
     uint64_t total_completed = 0;
     uint64_t total_cancelled = 0;
+    uint64_t total_failed = 0;
     uint64_t total_batch_steps = 0;
     uint64_t max_concurrent_batch_observed = 0;
     uint64_t total_prompt_tokens = 0;
@@ -174,6 +182,9 @@ struct SchedulerStats {
     uint64_t prefilling_slots = 0;
     uint64_t total_prefill_chunks = 0;
     uint64_t total_srpt_reorders = 0;
+    // V10 Wave 2B-2 burst-coalescing & packed batch-prefill telemetry:
+    uint64_t total_batch_prefills = 0;
+    uint64_t total_burst_coalesces = 0;
 };
 
 // Thread-safe per-request handle returned by ContinuousBatchScheduler::submit().
@@ -188,7 +199,7 @@ public:
 
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<int32_t> pending_tokens;
+        std::vector<int32_t> pending_tokens;
         GenerationStats stats;
         std::string error;
     };
@@ -276,7 +287,10 @@ private:
 
     void scheduler_loop();
     void wake_loop();
-    void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled);
+    // failed=true marks a backend/server-side failure (counted apart from completed/cancelled).
+    void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);
+    // Fail an active slot with a visible error: finish_reason="error" + GenerationStats::error.
+    void fail_slot(ActiveSlot& slot, const std::string& err);
     void cancel_prefilling_slot(PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err = {});
     void emit_token_to_state(ActiveSlot& slot, int32_t tok);
     int32_t alloc_free_slot();
@@ -307,6 +321,7 @@ private:
     std::atomic<uint64_t> total_admitted_{0};
     std::atomic<uint64_t> total_completed_{0};
     std::atomic<uint64_t> total_cancelled_{0};
+    std::atomic<uint64_t> total_failed_{0};
     std::atomic<uint64_t> total_batch_steps_{0};
     std::atomic<uint64_t> max_concurrent_batch_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
@@ -316,6 +331,8 @@ private:
     std::atomic<uint64_t> total_rep_guard_stops_{0};
     std::atomic<uint64_t> total_prefill_chunks_{0};
     std::atomic<uint64_t> total_srpt_reorders_{0};
+    std::atomic<uint64_t> total_batch_prefills_{0};
+    std::atomic<uint64_t> total_burst_coalesces_{0};
 };
 
 } // namespace chonk
