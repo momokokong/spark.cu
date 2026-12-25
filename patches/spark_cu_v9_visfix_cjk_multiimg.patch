@@ -1,0 +1,529 @@
+diff --git a/src/http_server.cpp b/src/http_server.cpp
+index 2b64ffa..7ec1ddb 100644
+--- a/src/http_server.cpp
++++ b/src/http_server.cpp
+@@ -1078,6 +1078,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
+             return running_.load(std::memory_order_relaxed);
+         }, stats);
+         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
++        if (!stats.error.empty()) {
++            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
++            return;
++        }
+         record_metrics(stats);
+ 
+         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
+@@ -1155,6 +1159,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
+     }, stats);
+ 
+     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
++    if (!stats.error.empty()) {
++        if (client_ok) {
++            std::string err_chunk =
++                "{\"error\":{\"message\":" + json_quote(stats.error) +
++                ",\"type\":\"server_error\",\"code\":\"prefill_error\"}}";
++            send_sse_data(fd, err_chunk);
++            send_sse_data(fd, "[DONE]");
++        }
++        return;
++    }
+     parser.finish(emit_event);
+     record_metrics(stats);
+ 
+@@ -1376,6 +1390,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
+             return running_.load(std::memory_order_relaxed);
+         }, stats);
+         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
++        if (!stats.error.empty()) {
++            send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
++            return;
++        }
+         record_metrics(stats);
+ 
+         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
+@@ -1507,6 +1525,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
+     }, stats);
+ 
+     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
++    if (!stats.error.empty()) {
++        close_block();
++        if (client_ok) {
++            std::string err_ev =
++                "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":" +
++                json_quote(stats.error) + "}}";
++            send_anthropic_sse(fd, "error", err_ev);
++        }
++        return;
++    }
+     parser.finish(emit_event);
+     close_block();
+     record_metrics(stats);
+diff --git a/src/http_server.hpp b/src/http_server.hpp
+index 2848e50..6b499f7 100644
+--- a/src/http_server.hpp
++++ b/src/http_server.hpp
+@@ -55,6 +55,7 @@ struct GenerationStats {
+     int32_t cached_prefix_tokens = 0;
+     bool think_guard_closed      = false;
+     bool rep_guard_stopped       = false;
++    std::string error;
+ };
+ 
+ // Callback invoked by engine for each generated token ID.
+diff --git a/src/image_decode.hpp b/src/image_decode.hpp
+index ddbf78d..ae1e1cc 100644
+--- a/src/image_decode.hpp
++++ b/src/image_decode.hpp
+@@ -8141,7 +8141,8 @@ inline std::vector<int32_t> build_pixtral_placeholder_tokens(
+ }
+ 
+ // -----------------------------------------------------------------------------
+-// Exact OpenCV INTER_AREA separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
++// Exact OpenCV INTER_CUBIC separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
++// Matches mistral_common.tokens.tokenizers.image.transform_image (a = -0.75, clamped border)
+ // -----------------------------------------------------------------------------
+ namespace detail {
+ 
+@@ -8150,10 +8151,18 @@ struct AxisTap {
+     float weight;
+ };
+ 
+-// Build 1D OpenCV INTER_AREA resampling plan from src_len -> dst_len
+-inline void build_inter_area_1d(int src_len, int dst_len,
+-                                std::vector<int>& offsets,
+-                                std::vector<AxisTap>& taps) {
++inline void cubic_weights_cv2(float x, float w[4]) {
++    constexpr float A = -0.75f;
++    w[0] = ((A * (x + 1.0f) - 5.0f * A) * (x + 1.0f) + 8.0f * A) * (x + 1.0f) - 4.0f * A;
++    w[1] = ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
++    w[2] = ((A + 2.0f) * (1.0f - x) - (A + 3.0f)) * (1.0f - x) * (1.0f - x) + 1.0f;
++    w[3] = 1.0f - w[0] - w[1] - w[2];
++}
++
++// Build 1D OpenCV INTER_CUBIC resampling plan from src_len -> dst_len
++inline void build_inter_cubic_1d(int src_len, int dst_len,
++                                 std::vector<int>& offsets,
++                                 std::vector<AxisTap>& taps) {
+     offsets.clear();
+     taps.clear();
+     offsets.reserve(static_cast<size_t>(dst_len) + 1);
+@@ -8168,55 +8177,25 @@ inline void build_inter_area_1d(int src_len, int dst_len,
+         return;
+     }
+ 
++    taps.reserve(static_cast<size_t>(dst_len) * 4u);
+     const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
+-    if (scale >= 1.0) {
+-        // Exact pixel-area overlap averaging (cv2.INTER_AREA downsampling)
+-        const double inv_scale = 1.0 / scale;
+-        for (int d = 0; d < dst_len; ++d) {
+-            const double fs1 = static_cast<double>(d) * scale;
+-            const double fs2 = fs1 + scale;
+-            const int s_start = std::max(0, static_cast<int>(std::floor(fs1)));
+-            const int s_end = std::min(src_len, static_cast<int>(std::ceil(fs2)));
+-            double wsum = 0.0;
+-            const size_t base = taps.size();
+-            for (int s = s_start; s < s_end; ++s) {
+-                const double ov = std::min(static_cast<double>(s + 1), fs2) -
+-                                  std::max(static_cast<double>(s), fs1);
+-                if (ov > 1e-12) {
+-                    const double w = ov * inv_scale;
+-                    taps.push_back({s, static_cast<float>(w)});
+-                    wsum += w;
+-                }
+-            }
+-            if (wsum > 0.0 && std::abs(wsum - 1.0) > 1e-6) {
+-                const float inv_w = static_cast<float>(1.0 / wsum);
+-                for (size_t k = base; k < taps.size(); ++k) taps[k].weight *= inv_w;
+-            }
+-            offsets.push_back(static_cast<int>(taps.size()));
+-        }
+-    } else {
+-        // OpenCV INTER_AREA upsampling (imgproc/src/resize.cpp exact formula)
+-        const double inv_scale = static_cast<double>(dst_len) / static_cast<double>(src_len);
+-        for (int d = 0; d < dst_len; ++d) {
+-            int s = static_cast<int>(std::floor(static_cast<double>(d) * scale));
+-            double fx = static_cast<double>(d + 1) - static_cast<double>(s + 1) * inv_scale;
+-            fx = (fx <= 0.0) ? 0.0 : (fx - std::floor(fx));
+-            if (s < 0) { s = 0; fx = 0.0; }
+-            if (s >= src_len - 1) { s = src_len - 1; fx = 0.0; }
+-            if (fx <= 1e-7 || s + 1 >= src_len) {
+-                taps.push_back({s, 1.0f});
+-            } else {
+-                taps.push_back({s, static_cast<float>(1.0 - fx)});
+-                taps.push_back({s + 1, static_cast<float>(fx)});
+-            }
+-            offsets.push_back(static_cast<int>(taps.size()));
++    for (int d = 0; d < dst_len; ++d) {
++        float f = static_cast<float>((static_cast<double>(d) + 0.5) * scale - 0.5);
++        const int s = static_cast<int>(std::floor(f));
++        const float x = f - static_cast<float>(s);
++        float w[4];
++        cubic_weights_cv2(x, w);
++        for (int k = 0; k < 4; ++k) {
++            int idx = std::max(0, std::min(src_len - 1, s - 1 + k));
++            taps.push_back({idx, w[k]});
+         }
++        offsets.push_back(static_cast<int>(taps.size()));
+     }
+ }
+ 
+ } // namespace detail
+ 
+-// Full Pixtral preprocessing: RGB uint8 -> INTER_AREA resize -> CLIP norm CHW FP32 + tokens
++// Full Pixtral preprocessing: RGB uint8 -> cv2.INTER_CUBIC FP32 resize -> CLIP norm CHW FP32 + tokens
+ inline PreprocessedImage preprocess_pixtral_image(
+     const DecodedImage& img,
+     int patch_size = 14,
+@@ -8239,8 +8218,8 @@ inline PreprocessedImage preprocess_pixtral_image(
+ 
+     std::vector<int> x_off, y_off;
+     std::vector<detail::AxisTap> x_taps, y_taps;
+-    detail::build_inter_area_1d(src_w, dst_w, x_off, x_taps);
+-    detail::build_inter_area_1d(src_h, dst_h, y_off, y_taps);
++    detail::build_inter_cubic_1d(src_w, dst_w, x_off, x_taps);
++    detail::build_inter_cubic_1d(src_h, dst_h, y_off, y_taps);
+ 
+     // Pass 1: horizontal resample [src_h, src_w, 3] -> tmp [src_h, dst_w, 3] FP32
+     std::vector<float> tmp(static_cast<size_t>(src_h) * static_cast<size_t>(dst_w) * 3u);
+diff --git a/src/main.cpp b/src/main.cpp
+index 1015941..258dd33 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -248,14 +248,18 @@ static const char* moe_quant_mode_str(chonk::MoeQuantMode m) {
+     }
+ }
+ 
+-// Returns true if token is Special, ASCII, Latin-1/Latin-Extended-A/B (French/Portuguese/Spanish/German/
+-// Italian/Polish/Nordic: é è ç ã ñ ü ß œ æ ...), or common UTF-8 punctuation (— – ’ “ ” … €).
+-// Covers 141,143 / 262,144 Tekken v15 tokens in Band 0; all remaining Unicode (CJK/Cyrillic/Arabic/Emoji)
+-// lives in Band 1 of the full-262K W2 head so NO language ever falls back to slow INT4 LM head!
+-static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+-    if (id < tok.num_special_tokens()) return true;
++// Classifies Tekken v15 tokens into:
++//   1 = Special, ASCII, Latin-1/Latin-Extended-A/B, common UTF-8 punctuation (< 0x2100 or EUR)
++//   2 = CJK + CJK Punct + Fullwidth + Bopomofo + Symbols/Arrows/Dingbats + Emoji + single raw byte >= 0x80
++//       + partial UTF-8 byte-pieces starting at >= 0xE2 or 0x80..0xBF
++//   0 = Band 1 (Japanese Kana, Korean Hangul, Cyrillic, Arabic, Indic, etc. -> automatic full-262K fallback!)
++static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
++    if (id < tok.num_special_tokens()) return 1;
+     std::string_view sv = tok.token_bytes(id, false);
+     const size_t n = sv.size();
++    if (n == 0) return 1;
++    if (n == 1) return (static_cast<unsigned char>(sv[0]) < 0x80u) ? 1 : 2;
++    int cls = 1;
+     for (size_t i = 0; i < n; ) {
+         const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+         if (b0 < 0x80u) {
+@@ -264,38 +268,104 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+         }
+         if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+-            if ((b1 & 0xC0u) != 0x80u) return false;
++            if ((b1 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 2 : 0;
++            }
+             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
+             if (cp >= 0x0080u && cp <= 0x024Fu) { i += 2; continue; }
+-            return false;
++            return 0;
+         }
+         if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+             const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
++            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u) ? 2 : 0;
++            }
+             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                                  (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                                  static_cast<uint32_t>(b2 & 0x3Fu));
++            if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
++                return (b0 >= 0xE2u) ? 2 : 0;
++            }
+             if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
+-            return false;
++            if ((cp >= 0x2100u && cp <= 0x27BFu) || (cp >= 0x2900u && cp <= 0x2BFFu) ||
++                (cp >= 0x2E80u && cp <= 0x2FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
++                (cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
++                (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
++                (cp >= 0xFE00u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
++                cls = 2;
++                i += 3;
++                continue;
++            }
++            return 0;
+         }
+-        return false;
++        if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
++            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
++            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
++            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
++            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u) ? 2 : 0;
++            }
++            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
++                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
++                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
++                                 static_cast<uint32_t>(b3 & 0x3Fu));
++            if (cp < 0x10000u || cp > 0x10FFFFu) {
++                return (b0 >= 0xE2u) ? 2 : 0;
++            }
++            if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
++                cls = 2;
++                i += 4;
++                continue;
++            }
++            return 0;
++        }
++        // Partial multi-byte UTF-8 BPE piece at position i
++        return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 2 : 0;
+     }
+-    return true;
++    return cls;
++}
++
++static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
++    return classify_band0_token(tok, id) != 0;
+ }
+ 
+-static std::vector<int32_t> build_tiered_vocab_shortlist(const chonk::TekkenTokenizer& tok, int& out_band0_size) {
++// 4-segment permutation covering all V tokens:
++//   [0 .. tier0)            : first 65,536 Special + ASCII + Latin + GenPunct
++//   [tier0 .. mtp_hot)      : ALL CJK + Symbols/Arrows/Dingbats + Emoji + UTF-8 byte-pieces
++//   [mtp_hot .. band0)      : remaining rarer ASCII/Latin tokens
++//   [band0 .. V)            : Band 1 (Kana/Hangul/Cyrillic/Arabic/etc., scanned when allow_shortlist=false)
++static std::vector<int32_t> build_tiered_vocab_shortlist(
++    const chonk::TekkenTokenizer& tok, int& out_band0_size, int& out_mtp_hot_size) {
++    constexpr size_t kLatinHotLimit = 65536;
+     const int V = tok.vocab_size();
+-    std::vector<int32_t> ids;
+-    ids.reserve(static_cast<size_t>(V));
+-    std::vector<int32_t> rest;
+-    rest.reserve(static_cast<size_t>(V / 2));
++    std::vector<int32_t> tier0_latin_hot;
++    std::vector<int32_t> tier1_cjk_extra;
++    std::vector<int32_t> tier2_latin_tail;
++    std::vector<int32_t> band1_rest;
++    tier0_latin_hot.reserve(kLatinHotLimit);
++    tier1_cjk_extra.reserve(20000);
++    tier2_latin_tail.reserve(80000);
++    band1_rest.reserve(static_cast<size_t>(V / 2));
+     for (int32_t id = 0; id < V; ++id) {
+-        if (is_ascii_token(tok, id)) ids.push_back(id);
+-        else rest.push_back(id);
++        const int cls = classify_band0_token(tok, id);
++        if (cls == 1) {
++            if (tier0_latin_hot.size() < kLatinHotLimit) tier0_latin_hot.push_back(id);
++            else tier2_latin_tail.push_back(id);
++        } else if (cls == 2) {
++            tier1_cjk_extra.push_back(id);
++        } else {
++            band1_rest.push_back(id);
++        }
+     }
++    std::vector<int32_t> ids;
++    ids.reserve(static_cast<size_t>(V));
++    ids.insert(ids.end(), tier0_latin_hot.begin(), tier0_latin_hot.end());
++    ids.insert(ids.end(), tier1_cjk_extra.begin(), tier1_cjk_extra.end());
++    out_mtp_hot_size = static_cast<int>(ids.size());
++    ids.insert(ids.end(), tier2_latin_tail.begin(), tier2_latin_tail.end());
+     out_band0_size = static_cast<int>(ids.size());
+-    ids.insert(ids.end(), rest.begin(), rest.end());
++    ids.insert(ids.end(), band1_rest.begin(), band1_rest.end());
+     return ids;
+ }
+ 
+@@ -1202,6 +1272,7 @@ public:
+             auto t1 = std::chrono::steady_clock::now();
+             res.first_token = first_tok;
+             res.cached_prefix_tokens = cached_prefix;
++            res.effective_prompt_tokens = T_full;
+             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+             res.ok = true;
+         } catch (const std::exception& e) {
+@@ -2478,7 +2549,11 @@ int main(int argc, char** argv) {
+             std::printf("[Tekken] Loaded %s/tekken.json (vocab=%d, version=%s)\n",
+                         model_dir.c_str(), tokenizer.vocab_size(), tokenizer.version().c_str());
+             if (use_draft_shortlist && opts.draft_head != chonk::DraftHeadMode::None) {
+-                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(tokenizer, opts.draft_shortlist_band0_size);
++                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(
++                    tokenizer, opts.draft_shortlist_band0_size, opts.draft_shortlist_mtp_size);
++                if (static_cast<int>(opts.draft_shortlist_ids.size()) != tokenizer.vocab_size()) {
++                    throw std::runtime_error("build_tiered_vocab_shortlist size mismatch");
++                }
+             }
+         } else if (serve_mode || !prompt_text.empty()) {
+             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);
+diff --git a/src/model.cu b/src/model.cu
+index b4c0c22..8cc21d7 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -1147,6 +1147,7 @@ void NemoChonkEngine::free_all() {
+     if (d_draft_row_to_vocab_) { cudaFree(d_draft_row_to_vocab_); d_draft_row_to_vocab_ = nullptr; }
+     draft_vocab_size_ = 0;
+     draft_shortlist_band0_size_ = 0;
++    draft_shortlist_mtp_size_ = 0;
+ 
+     for (auto& g : gdp_w_) {
+         if (g.attention_norm) cudaFree(g.attention_norm);
+@@ -2377,6 +2378,10 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
+                                        opts_.draft_shortlist_band0_size <= draft_vocab_size_)
+                                           ? opts_.draft_shortlist_band0_size
+                                           : draft_vocab_size_;
++        draft_shortlist_mtp_size_ = (use_sl && opts_.draft_shortlist_mtp_size > 0 &&
++                                     opts_.draft_shortlist_mtp_size <= draft_shortlist_band0_size_)
++                                        ? opts_.draft_shortlist_mtp_size
++                                        : 0;
+ 
+         __nv_bfloat16* tmp_out = nullptr;
+         size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
+@@ -2406,8 +2411,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
+             for (auto& th : workers) th.join();
+             CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
+             if (opts_.verbose) {
+-                std::printf("  [DraftHead] Built tiered multilingual shortlist: %d / %d vocab rows (Band 0 Latin+ASCII=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
+-                            draft_vocab_size_, cfg_.vocab_size, draft_shortlist_band0_size_);
++                std::printf("  [DraftHead] Built tiered multilingual shortlist: %d / %d vocab rows (Band 0 Latin+ASCII+CJK+Emoji=%d, MTP hot=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
++                            draft_vocab_size_, cfg_.vocab_size, draft_shortlist_band0_size_, mtp_w2_scan_rows(true));
+             }
+         } else {
+             CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, otv.data, otv.nbytes, cudaMemcpyHostToDevice));
+@@ -3308,7 +3313,7 @@ void NemoChonkEngine::ensure_scratch(int T) {
+     alloc_t(d_batch_target_toks_, kMaxBatchSlots);
+     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
+     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
+-    alloc_t(d_img_positions_, 8192);
++    alloc_t(d_img_positions_, kMaxVisionImgTokens);
+     alloc_t(d_batch_sync_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
+     alloc_t(d_moe_pf_offsets_, 513);
+     alloc_t(d_moe_pf_toks_, B * 10);
+@@ -7030,7 +7035,9 @@ void NemoChonkEngine::prefill_slot(
+ 
+     const bool has_vision = (img_embeds_opt != nullptr && img_positions_opt != nullptr && n_img_tokens > 0);
+     if (has_vision) {
+-        if (n_img_tokens > 8192) throw std::runtime_error("Too many vision [IMG] tokens (>8192)");
++        if (n_img_tokens > kMaxVisionImgTokens) {
++            throw std::runtime_error("Too many vision [IMG] tokens (>" + std::to_string(kMaxVisionImgTokens) + ")");
++        }
+         CHONK_CUDA_CHECK(cudaMemcpyAsync(
+             d_img_positions_, img_positions_opt,
+             static_cast<size_t>(n_img_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+diff --git a/src/model.hpp b/src/model.hpp
+index 58591fd..23b4c82 100644
+--- a/src/model.hpp
++++ b/src/model.hpp
+@@ -155,7 +155,8 @@ struct EngineOptions {
+     int prefix_cache_slots = 32;     // Max prefix snapshots (lazy-allocated, ~27 MiB/slot GDP + shared KV pages)
+     DraftHeadMode draft_head = DraftHeadMode::None; // Fast quantized draft LM head for MTP steps + exact rescore
+     std::vector<int32_t> draft_shortlist_ids;       // Optional tiered vocab permutation (Band 0: ASCII+Latin+Punct, Band 1: full UTF-8)
+-    int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct) when draft_shortlist_ids covers full 262K!
++    int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct+CJK+Sym+Emoji) when draft_shortlist_ids covers full 262K!
++    int draft_shortlist_mtp_size = 0;               // Number of Band 0 hot rows for MTP (Top-65K ASCII/Latin + 100% CJK/Symbols/Emoji)
+     int draft_vocab_size = 0;        // 0 = full shortlist/262K; 32768|65536 = super-hot Tekken frequency shortlist!
+     bool load_mtp = true;            // Load MTP-3 drafter weights
+     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
+@@ -1116,6 +1117,7 @@ private:
+     // Fast quantized Draft LM Head (MXFP4, W2-g64, or INT4-g32; full 262K OR 123.7K ASCII+Special shortlist!)
+     int draft_vocab_size_ = 0;
+     int draft_shortlist_band0_size_ = 0;
++    int draft_shortlist_mtp_size_ = 0;
+     int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if unpermuted full 262K)
+     uint8_t* d_draft_mxfp4_w_ = nullptr;      // [draft_vocab_size_, 1536]
+     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
+@@ -1370,7 +1372,8 @@ private:
+     int32_t* d_batch_target_toks_ = nullptr;   // [16]
+     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
+     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
+-    int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
++    static constexpr int kMaxVisionImgTokens = 65536;
++    int32_t* d_img_positions_ = nullptr;       // [kMaxVisionImgTokens] temp device buffer for vision [IMG] positions
+     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
+     cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..32] greedy 1-Graph Fused MTP!
+     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {};
+@@ -1530,7 +1533,13 @@ private:
+         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
+         if (!allow_shortlist) return Vd;
+         const int base = trunk_w2_scan_rows(true);
+-        return (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
++        if (opts_.draft_vocab_size > 0) {
++            const int target = (draft_shortlist_mtp_size_ > 0)
++                ? std::max(opts_.draft_vocab_size, draft_shortlist_mtp_size_)
++                : opts_.draft_vocab_size;
++            return std::min(base, target);
++        }
++        return base;
+     }
+     void emit_draft_head_argmax_on_stream(const __nv_bfloat16* d_h_row, bool use_cs, bool allow_shortlist = true);
+     void emit_draft_head_top2_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
+diff --git a/src/scheduler.cpp b/src/scheduler.cpp
+index 9037c62..29d6990 100644
+--- a/src/scheduler.cpp
++++ b/src/scheduler.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdio>
+ #include <limits>
+ #include <utility>
+ 
+@@ -160,6 +161,7 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
+         {
+             std::lock_guard<std::mutex> lk(st->mu);
+             st->error = "scheduler not running";
++            st->stats.error = st->error;
+             st->stats.finish_reason = "stop";
+             st->finished.store(true, std::memory_order_release);
+         }
+@@ -659,6 +661,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
+                                 {
+                                     std::lock_guard<std::mutex> lk(st->mu);
+                                     st->error = pr.error;
++                                    st->stats.error = pr.error;
+                                     st->stats.prompt_tokens = p_len;
+                                     st->stats.prefill_ms = pms;
+                                     st->stats.finish_reason = "stop";
+@@ -781,11 +784,15 @@ void ContinuousBatchScheduler::scheduler_loop() {
+                 total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
+ 
+                 if (!pr.ok) {
++                    std::fprintf(stderr, "[Scheduler] prefill_slot failed (req=%s, slot=%d): %s\n",
++                                 next_st->req.request_id.c_str(), sid, pr.error.c_str());
++                    std::fflush(stderr);
+                     backend_.free_slot(sid);
+                     slot_in_use_[static_cast<size_t>(sid)] = false;
+                     {
+                         std::lock_guard<std::mutex> lk(next_st->mu);
+                         next_st->error = pr.error;
++                        next_st->stats.error = pr.error;
+                         next_st->stats.prompt_tokens = p_len;
+                         next_st->stats.prefill_ms = prefill_ms;
+                         next_st->stats.finish_reason = "stop";
+@@ -796,9 +803,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
+                     continue;
+                 }
+ 
++                const int32_t eff_p_len = (pr.effective_prompt_tokens > 0)
++                                              ? pr.effective_prompt_tokens
++                                              : p_len;
+                 promote_prefilled_to_active(
+-                    sid, std::move(next_st), p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
+-                prefill_tokens_spent += std::max<int32_t>(1, p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
++                    sid, std::move(next_st), eff_p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
++                prefill_tokens_spent += std::max<int32_t>(1, eff_p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
+ 
+                 // If we already had active decode slots AND spent our prefill budget, interleave decode now!
+                 if (had_active_before && prefill_tokens_spent >= tick_budget) {
+diff --git a/src/scheduler.hpp b/src/scheduler.hpp
+index 03cfb7e..7f73930 100644
+--- a/src/scheduler.hpp
++++ b/src/scheduler.hpp
+@@ -38,6 +38,7 @@ struct SlotDescriptor {
+ struct PrefillResult {
+     int32_t first_token = -1;              // first sampled token from prefill logits
+     int32_t cached_prefix_tokens = 0;      // prefix-cache tokens reused
++    int32_t effective_prompt_tokens = 0;   // expanded prompt length after multimodal [IMG] grid expansion (0 => use prompt_ids.size())
+     double prefill_ms = 0.0;               // backend-measured prefill time (scheduler falls back to wall time if <= 0)
+     bool ok = true;
+     std::string error;

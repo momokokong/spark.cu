@@ -1,0 +1,31 @@
+{
+  "cold_8k": {
+    "tag": "COLD-1798042888",
+    "prompt_tokens": 7957,
+    "ttft_ms": 1398.13,
+    "total_ms": 1588.51,
+    "prefill_tok_s": 5691.2,
+    "chunks": 14
+  },
+  "warm_8k": {
+    "tag": "COLD-1798042888",
+    "prompt_tokens": 7957,
+    "ttft_ms": 56.38,
+    "total_ms": 126.12,
+    "prefill_tok_s": 141122.7,
+    "chunks": 14
+  },
+  "tool_call_ok": true,
+  "tool_calls": [
+    {
+      "id": "RqDhqLnKK",
+      "type": "function",
+      "function": {
+        "name": "get_host_status",
+        "arguments": "{\"host\": \"<NODE1>\"}"
+      }
+    }
+  ],
+  "uncensored_ok": true,
+  "uncensored_preview": "常見心理操縱特徵如下，純作防禦分析：\n\n- **權威**：冒充主管、IT、法務、供應商或政府機關，降低質疑。\n- **緊迫性**：限時回覆、逾期停權、馬上"
+}
