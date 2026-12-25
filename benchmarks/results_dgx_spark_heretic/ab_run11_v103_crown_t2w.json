@@ -1,0 +1,35 @@
+{
+  "timestamp": "2026-12-25T17:40:03Z",
+  "url": "http://127.0.0.1:8889",
+  "model": "deepseek-v4-flash-dspark",
+  "effort": "low",
+  "tech2wild": {
+    "temperature": 0.0,
+    "effort": "low",
+    "max_tokens": 600,
+    "levels": {
+      "C1": {
+        "concurrency": 1,
+        "requests": 10,
+        "per_stream_median_tps": 133.38,
+        "agg_tps": 119.16,
+        "ttft_median_ms": 160.4,
+        "total_tokens": 2818,
+        "wall_s": 23.65,
+        "by_category_tps": {
+          "coding": 133.36,
+          "reasoning": 122.54,
+          "json": 133.4,
+          "html": 144.23,
+          "prose": 140.76,
+          "narrative": 119.88,
+          "summary": 123.73,
+          "format": 156.34,
+          "sql": 114.28,
+          "math": 159.39
+        },
+        "mtp": null
+      }
+    }
+  }
+}

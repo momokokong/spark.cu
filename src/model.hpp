@@ -1810,7 +1810,8 @@ private:
     int32_t* d_batch_target_toks_ = nullptr;   // [16]
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
-    int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
+    static constexpr int kMaxVisionImgTokens = 65536;
+    int32_t* d_img_positions_ = nullptr;       // [kMaxVisionImgTokens] temp device buffer for vision [IMG] positions
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
     cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..32] greedy 1-Graph Fused MTP!
     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {};
@@ -1978,10 +1979,12 @@ private:
     bool draft_has_full_vocab() const {
         return d_draft_row_to_vocab_ == nullptr || draft_vocab_size_ >= cfg_.vocab_size;
     }
-    int trunk_w2_scan_rows(bool /*allow_shortlist*/) const {
-        // Trunk verification must NEVER drop Band-1 (Korean/CJK/Cyrillic/Arabic/Emoji) tokens,
-        // even when the prompt itself is pure ASCII or contains JSON \uXXXX escapes!
-        return (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
+    int trunk_w2_scan_rows(bool allow_shortlist) const {
+        const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
+        if (allow_shortlist && draft_shortlist_band0_size_ > 0 && draft_shortlist_band0_size_ < Vd) {
+            return draft_shortlist_band0_size_;
+        }
+        return Vd;
     }
     int mtp_w2_scan_rows(bool allow_shortlist, int slot = -1) const {
         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
@@ -2000,9 +2003,11 @@ private:
                                         int32_t* dst_top1, int32_t* dst_top2, int slot = -1);
     void emit_draft_head_sample_on_stream(const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
                                           int32_t* dst_tok, int32_t* saved_ids, float* saved_probs,
-                                          int32_t* dst_tok_b0 = nullptr, float* saved_probs_b0 = nullptr);
+                                          int32_t* dst_tok_b0 = nullptr, float* saved_probs_b0 = nullptr,
+                                          int slot = -1);
     void emit_draft_head_bushy_tree5_on_stream(const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
-                                               int32_t* dst_toks, int32_t* saved_ids, float* saved_probs);
+                                               int32_t* dst_toks, int32_t* saved_ids, float* saved_probs,
+                                               int slot = -1);
     void run_gdp_tree_devmask(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                               int T, const uint32_t* d_packed_parents, const uint64_t* d_packed_anc_masks);
     void run_dsa_tree_devmask(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
@@ -2075,7 +2080,7 @@ private:
     void run_mtp_body_batch_on_stream(const __nv_bfloat16* d_h_prev, int B, int T_per_seq,
                                       const int32_t* d_valid_lens = nullptr,
                                       bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);
-    void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
+    void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist, bool use_latin_tier = false);
     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
                                         int32_t* dst_tok, void* dst_conf, int slot = -1);
