@@ -28,6 +28,7 @@
 #include "v11_fitq_eora_format.hpp"
 #include "kernels_fitq_eora_v11.cuh"
 #include "prefill_fp8.cuh"
+#include <limits>
 #include "prefill_nvfp4.cuh"
 
 #include <cublas_v2.h>
@@ -7959,7 +7960,8 @@ void NemoChonkEngine::run_moe(
                     d_tiles, d_moe_pf_num_tiles_v8_, T, TOP_K, E, 128, strm);
             }
 
-            const bool use_2term = (T < 1024) && (d_moe_a_fp4_lo_ != nullptr) && (d_moe_sa_lo_ != nullptr);
+            const bool use_2term = (T < 1024 || (moe_slot >= 0 && (moe_slot < 10 || moe_slot >= 22))) &&
+                                   (d_moe_a_fp4_lo_ != nullptr) && (d_moe_sa_lo_ != nullptr);
             if (use_2term) {
                 launch_quant_bf16_to_mxfp4_2term_v8(
                     d_lat_in_bf16_, d_moe_a_fp8_, d_moe_sa_, d_moe_a_fp4_lo_, d_moe_sa_lo_, T, K_lat, strm);
@@ -9550,14 +9552,17 @@ void NemoChonkEngine::prefill_slot(
     bool compute_logits,
     int kv_pos_start,
     bool skip_tail_l43_hint,
-    bool save_final_snap) {
+    bool save_final_snap,
+    bool need_full_hidden) {
 
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (T <= 0) return;
     if (kv_pos_start + T > opts_.max_seq_len) throw std::runtime_error("Sequence length exceeds max_seq_len");
+    const int eff_chunk = effective_prefill_chunk();
+    const bool rolling_hidden = (!need_full_hidden && T > eff_chunk);
     ensure_slot_pages(slot, kv_pos_start, kv_pos_start + T);
-    ensure_hidden_capacity(T);
-    ensure_scratch(T);
+    ensure_hidden_capacity(rolling_hidden ? eff_chunk : T);
+    ensure_scratch(std::min(T, eff_chunk));
 
     // V9 Wave A4 + Wave 5E: Release 18 MiB MTP/P-EAGLE-3 L2 pin during heavy prefill; re-enable on exit!
     if (peagle3_engine_ != nullptr) {
@@ -9585,7 +9590,6 @@ void NemoChonkEngine::prefill_slot(
     }
 
     // V9/Wave 5C Single-Chunk 8K Prefill + In-Flight Mid-Chunk GDP Snapshot (<5 ms Warm 8K exact, ~35 ms changed tail!)
-    const int eff_chunk = effective_prefill_chunk();
     const bool auto_snap = (opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
     std::vector<int> snap_cuts;
     size_t snap_cut_i = 0;
@@ -9653,14 +9657,15 @@ void NemoChonkEngine::prefill_slot(
         // Keep final-layer hidden valid at inflight_mid_tok - 1 when capturing an in-flight snapshot!
         const bool skip_tail_l43 = opts_.use_prefill_v8 && is_final_chunk && !doing_inflight_snap &&
                                    (skip_tail_l43_hint || !mtp_w_.loaded) && !do_dflash_prefill;
+        const size_t h_off = rolling_hidden ? 0u : static_cast<size_t>(off);
         run_trunk_body_on_stream(
             chunk, kv_pos_start + off, slot, nullptr, false, nullptr,
-            d_final_hidden_ + static_cast<size_t>(off) * cfg_.dim,
+            d_final_hidden_ + h_off * cfg_.dim,
             has_vision ? img_embeds_opt : nullptr,
             has_vision ? d_img_positions_ : nullptr,
             has_vision ? n_img_tokens : 0,
             off,
-            (mtp_w_.has_3tap || eagle3_capture_taps_) ? (d_eagle3_taps_ + static_cast<size_t>(off) * 3 * cfg_.dim) : nullptr,
+            (mtp_w_.has_3tap || eagle3_capture_taps_) ? (d_eagle3_taps_ + h_off * 3 * cfg_.dim) : nullptr,
             skip_tail_l43);
         inflight_gdp_snap_ = InflightGdpSnapCtx{};
         dflash_capture_taps_ = false;
@@ -9698,35 +9703,127 @@ void NemoChonkEngine::prefill_slot(
             dflash_cache_ctx_len_ = kv_pos_start + off + chunk;
         }
         off += chunk;
+        last_prefill_hidden_rows_ = rolling_hidden ? chunk : off;
 
         if (auto_snap && (std::binary_search(snap_cuts.begin(), snap_cuts.end(), off) ||
                           (save_final_snap && off == T && T >= 512))) {
+            const size_t snap_row = rolling_hidden ? static_cast<size_t>(chunk - 1) : static_cast<size_t>(off - 1);
             std::vector<int32_t> mid_toks(tokens, tokens + off);
             save_prefix_snapshot_from_slot(
-                slot, mid_toks, d_final_hidden_ + static_cast<size_t>(off - 1) * cfg_.dim, false,
-                mtp_w_.has_3tap ? (d_eagle3_taps_ + static_cast<size_t>(off - 1) * 3 * cfg_.dim) : nullptr);
+                slot, mid_toks, d_final_hidden_ + snap_row * cfg_.dim, false,
+                mtp_w_.has_3tap ? (d_eagle3_taps_ + snap_row * 3 * cfg_.dim) : nullptr);
         }
     }
 
+    const size_t last_row = static_cast<size_t>(last_prefill_hidden_rows_ - 1);
     // Save last prefill hidden row into slot's persistent verify pool [slot, 0] for batched MTP!
     CHONK_CUDA_CHECK(cudaMemcpyAsync(
         d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * cfg_.dim,
-        d_final_hidden_ + static_cast<size_t>(T - 1) * cfg_.dim,
+        d_final_hidden_ + last_row * cfg_.dim,
         static_cast<size_t>(cfg_.dim) * sizeof(__nv_bfloat16),
         cudaMemcpyDeviceToDevice, stream_));
     if ((mtp_w_.has_3tap || eagle3_capture_taps_) && d_slot_verify_taps_ != nullptr && d_eagle3_taps_ != nullptr) {
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * cfg_.dim,
-            d_eagle3_taps_ + static_cast<size_t>(T - 1) * 3 * cfg_.dim,
+            d_eagle3_taps_ + last_row * 3 * cfg_.dim,
             static_cast<size_t>(3) * cfg_.dim * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_));
     }
 
     if (compute_logits) {
-        run_linear_f32(w_lm_head_, d_final_hidden_ + static_cast<size_t>(T - 1) * cfg_.dim, d_logits_, 1);
+        run_linear_f32(w_lm_head_, d_final_hidden_ + last_row * cfg_.dim, d_logits_, 1);
     }
     slot_seq_len_[slot] = kv_pos_start + T;
     if (slot == 0) seq_len_ = slot_seq_len_[0];
+}
+
+void NemoChonkEngine::compute_prompt_logprobs_slot(
+    int slot,
+    const int32_t* tokens,
+    int T,
+    std::vector<float>& out_prompt_lps,
+    int32_t& out_first_token,
+    float& out_first_token_lp) {
+
+    if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
+    if (T <= 0 || T > opts_.max_seq_len) throw std::runtime_error("Prompt length out of bounds");
+
+    reset_slot(slot);
+    ensure_slot_pages(slot, 0, T);
+    const int chunk_cap = std::min(effective_prefill_chunk(), 4096);
+    ensure_hidden_capacity(std::min(T, chunk_cap));
+    ensure_scratch(std::min(T, chunk_cap));
+
+    out_prompt_lps.assign(static_cast<size_t>(T), std::numeric_limits<float>::quiet_NaN());
+    out_first_token = 0;
+    out_first_token_lp = 0.0f;
+
+    int32_t* d_targets = nullptr;
+    float* d_out_lp = nullptr;
+    int32_t* d_out_arg = nullptr;
+    CHONK_CUDA_CHECK(cudaMalloc(&d_targets, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+    CHONK_CUDA_CHECK(cudaMalloc(&d_out_lp, static_cast<size_t>(kMaxBatchSlots) * sizeof(float)));
+    CHONK_CUDA_CHECK(cudaMalloc(&d_out_arg, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+    struct TmpGuard {
+        int32_t* a; float* b; int32_t* c;
+        ~TmpGuard() {
+            if (a) cudaFree(a);
+            if (b) cudaFree(b);
+            if (c) cudaFree(c);
+        }
+    } tmp_guard{d_targets, d_out_lp, d_out_arg};
+
+    int32_t h_targets[kMaxBatchSlots];
+    float h_lps[kMaxBatchSlots];
+    int32_t h_args[kMaxBatchSlots];
+
+    int off = 0;
+    while (off < T) {
+        const int chunk = std::min(chunk_cap, T - off);
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(
+            d_token_ids_, tokens + off,
+            static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        run_trunk_body_on_stream(
+            chunk, off, slot, nullptr, false, nullptr,
+            d_final_hidden_,
+            nullptr, nullptr, 0, 0,
+            nullptr, /*skip_tail_l43=*/false);
+
+        for (int r0 = 0; r0 < chunk; r0 += kMaxBatchSlots) {
+            const int M_lm = std::min(kMaxBatchSlots, chunk - r0);
+            for (int m = 0; m < M_lm; ++m) {
+                const int pos = off + r0 + m;
+                h_targets[m] = (pos + 1 < T) ? tokens[pos + 1] : -1;
+            }
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                d_targets, h_targets, static_cast<size_t>(M_lm) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream_));
+            run_linear_f32(w_lm_head_, d_final_hidden_ + static_cast<size_t>(r0) * cfg_.dim, d_logits_, M_lm);
+            kernels::exact_row_logprobs_and_argmax_f32_kernel<<<M_lm, 256, 0, stream_>>>(
+                d_logits_, d_targets, cfg_.vocab_size, d_out_lp, d_out_arg);
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                h_lps, d_out_lp, static_cast<size_t>(M_lm) * sizeof(float),
+                cudaMemcpyDeviceToHost, stream_));
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                h_args, d_out_arg, static_cast<size_t>(M_lm) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, stream_));
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            for (int m = 0; m < M_lm; ++m) {
+                const int pos = off + r0 + m;
+                if (pos + 1 < T) {
+                    out_prompt_lps[static_cast<size_t>(pos + 1)] = h_lps[m];
+                } else {
+                    out_first_token = h_args[m];
+                    out_first_token_lp = h_lps[m];
+                }
+            }
+        }
+        off += chunk;
+    }
+
+    slot_seq_len_[slot] = T;
+    if (slot == 0) seq_len_ = T;
 }
 
 void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
@@ -12049,8 +12146,10 @@ void NemoChonkEngine::step_mtp_batch(
     if (B < 1 || B > kMaxMtpBatchSlots) throw std::runtime_error("step_mtp_batch requires B in 1..32");
 
     // V8: B=1..4 supports up to k_draft=3 (M_ver<=16); B=5..32 uses k_draft=1 (B=8 -> M_ver=16, B=9..32 -> M_ver<=64 on persistent sparse W2!)
-    const int k_draft = (B >= 5) ? 1 : ((B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3)
-                            ? opts_.batch_mtp_depth : 3);
+    const int k_draft = (B >= 5) ? 1
+                      : ((B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3)
+                             ? opts_.batch_mtp_depth
+                             : ((B == 4) ? 2 : 3));
     const int V_per = k_draft + 1;
     const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
     const int M_ver = B * V_per;

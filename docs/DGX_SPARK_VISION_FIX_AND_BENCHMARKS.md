@@ -293,3 +293,32 @@ Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-c
 | **PR `#6` Image Prefix Cache** | `401/500` (`205.4 ms`) | `401/501` (`211.8 ms`) | Parity |
 | **`tool_choice`: `auto` / `required` / `named`** | PASS / **FAIL** / PASS | **PASS / PASS / PASS** | **Fixed (`PR #11`)** |
 | Uncensored / GPU Alloc | PASS / `75.41 GiB` | **PASS / `75.41 GiB`** | Parity |
+
+---
+
+<a name="v10-3-hybrid-band0"></a>
+## 繁體中文／English：`spark.cu v10.3-hybrid`（`000818f090` + Band-0 Trunk W2）三方 A/B 實測（Run 11/12）
+
+上游 `andginja/spark.cu` **`v10.3`（`000818f090`）** 同時包含 **`v10.2`**（`/tokenize`、`/v1/completions`、`echo+logprobs`、`ignore_eos`、`O(1)-VRAM` long prefill）與 **`v10.3`**（chunked prefill interleaving、16-layer 2-term MoE prefill、`B=4 K=2` V10 fusion），但將 `trunk_w2_scan_rows()` 改為無條件全掃 `262,144` 列，導致繁中／英文 decode 全面下降 **`3.5%～9.2%`**。
+
+本分支保留 `v10.3` 全數新功能並將 `trunk_w2_scan_rows()` 還原為 `v10.1` 的 **`156K` Band-0**（[`patches/spark_cu_v10_3_hybrid_visfix_cjk_tier1_band0.patch`](../patches/spark_cu_v10_3_hybrid_visfix_cjk_tier1_band0.patch)），在 **0 額外量化檔** 下同時取得 `O(1)-VRAM`（87K 後 `MemAvailable +2.99 GiB`）、`/tokenize`、`/v1/completions`、`Vision OCR 4/4` 零漏字與最高寫碼／AGG 吞吐。
+
+- **Binary**: `spark-cu-v10.3-hybrid-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `15M`, SHA-256 `67d2013c70efb9f82438f591e600e432ed6cf402aee5db98a035d30beff2d311`)
+- **Advisory**: Keep default `inp=0` — **DO NOT enable `--w1-bitplane-inplace`**.
+
+| Benchmark (1× DGX Spark `GB10`, `v10-crown`) | `v10.1` (Run 10) | `v10.3` 原版 (Run 11) | **`v10.3-hybrid` (Run 12 🏆)** | `hybrid` vs `v10.1` / `v10.3` |
+|---|---:|---:|---:|---:|
+| **`Tech2Wild C1` Median / Agg** | **`138.28`** / `121.77` | `133.38` / `119.16` | `137.99` / **`122.62 tok/s`** | AGG **`+0.7%`** / **`+2.9%`** |
+| **`zh_code_t1`** | `91.22 tok/s` | `87.63 tok/s` | **`98.31 tok/s`** | **`+7.8%`** / **`+12.2%`** |
+| **`en_code_t0`** | `109.16 tok/s` | `99.15 tok/s` | **`115.16 tok/s`** | **`+5.5%`** / **`+16.1%`** |
+| **`zh_prose_low_t0`** | `92.97 tok/s` | `88.90 tok/s` | **`93.66 tok/s`** | **`+0.7%`** / **`+5.4%`** |
+| `zh_prose_high_t0` | **`89.71 tok/s`** | `82.46 tok/s` | `87.06 tok/s` | `-3.0%` / **`+5.6%`** |
+| `openclaw_zh_emoji_t1` | **`87.09 tok/s`** | `85.54 tok/s` | `82.30 tok/s` | `-5.5%` / `-3.8%` |
+| `ja_fallback_t0` | `71.88 tok/s` | **`76.72 tok/s`** | `73.34 tok/s` | **`+2.0%`** / `-4.4%` |
+| `conc_4_zh` (4-stream agg) | **`144.82 agg`** | `136.45 agg` | `141.36 agg` | `-2.4%` / **`+3.6%`** |
+| `post_vision_decode` | **`96.01 tok/s`** | `90.22 tok/s` | `95.83 tok/s` | `-0.2%` / **`+6.2%`** |
+| **11K Cold Prefill** | `2,290.7 ms` (`4,803`) | `2,130.6 ms` (`5,163`) | **`2,130.1 ms` (`5,165`)** | **`+7.5%`** |
+| **44K / 87K Cold Prefill** | `6,978` / `14,006 ms` | `7,035` / `14,172 ms` | `7,035` / `14,115 ms` | Parity |
+| **87K 後 `MemAvailable`** | `22.26 GiB` | `23.74 GiB` | **`25.25 GiB`** | **`+2.99 GiB`** |
+| **Vision OCR** | 3/4 strict | **`4/4` PASS** | **`4/4` PASS (0 misses)** | Improved |
+| `/tokenize` & `/v1/completions` | N/A | N/A | **HTTP `200` PASS** | New (`v10.2`) |

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -444,6 +445,70 @@ int main(int argc, char** argv) {
             CHECK(peak_in_gen.load() >= 2); // proves concurrent non-blocking execution!
             std::printf("[PASS] 4 concurrent non-blocking HTTP SSE clients (peak concurrency=%d)\n",
                         peak_in_gen.load());
+        }
+
+        // 9f. POST /tokenize + POST /v1/completions (token-ID SSE, ignore_eos, echo+logprobs prompt NLL)
+        {
+            srv2.set_prompt_logprobs_fn([](const std::vector<int32_t>& pids, PromptLogprobsResult& out) {
+                out.ok = true;
+                out.prompt_logprobs.assign(pids.size(), -1.25f);
+                if (!out.prompt_logprobs.empty()) {
+                    out.prompt_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+                }
+                out.first_token = 42;
+                out.first_token_logprob = -0.5f;
+                out.prefill_ms = 2.0;
+                return true;
+            });
+
+            // /tokenize with add_special_tokens=false
+            const std::string t_body = "{\"model\":\"m\",\"prompt\":\"Hello world\",\"add_special_tokens\":false}";
+            std::string t_req = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " +
+                                std::to_string(t_body.size()) + "\r\n\r\n" + t_body;
+            auto tr = raw_http_call(port2, t_req);
+            CHECK(tr.find("200 OK") != std::string::npos);
+            auto tj = json::parse(http_body(tr));
+            CHECK(tj.at("count").as_int() == static_cast<int64_t>(tj.at("tokens").as_array().size()));
+            CHECK(tj.at("count").as_int() > 0);
+            CHECK(tj.at("tokens").as_array()[0].as_int() != tok.special().bos);
+
+            // /v1/completions with token-ID array + stream + ignore_eos
+            const std::string c_body =
+                "{\"model\":\"m\",\"prompt\":[42,42,42,42],\"add_special_tokens\":false,"
+                "\"max_tokens\":8,\"ignore_eos\":true,\"temperature\":0.0,\"stream\":true,"
+                "\"stream_options\":{\"include_usage\":true}}";
+            std::string c_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " +
+                                std::to_string(c_body.size()) + "\r\n\r\n" + c_body;
+            auto cr = raw_http_call(port2, c_req);
+            CHECK(cr.find("200 OK") != std::string::npos);
+            CHECK(cr.find("\"object\":\"text_completion\"") != std::string::npos);
+            CHECK(cr.find("\"prompt_tokens\":4") != std::string::npos);
+            CHECK(cr.find("data: [DONE]\n\n") != std::string::npos);
+            {
+                std::lock_guard<std::mutex> lk(cap_mu);
+                CHECK(last_captured.prompt_ids.size() == 4);
+                CHECK(last_captured.sampling.ignore_eos == true);
+                CHECK(last_captured.enable_think_guard == false);
+            }
+
+            // /v1/completions with echo=true, logprobs=1 (SparkModelBench fidelity lane)
+            const std::string f_body =
+                "{\"model\":\"m\",\"prompt\":\"Hello world test\",\"max_tokens\":1,"
+                "\"temperature\":0,\"echo\":true,\"logprobs\":1}";
+            std::string f_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " +
+                                std::to_string(f_body.size()) + "\r\n\r\n" + f_body;
+            auto fr = raw_http_call(port2, f_req);
+            CHECK(fr.find("200 OK") != std::string::npos);
+            auto fj = json::parse(http_body(fr));
+            const auto& lps = fj.at("choices").as_array()[0].at("logprobs").at("token_logprobs").as_array();
+            const int64_t ptoks = fj.at("usage").at("prompt_tokens").as_int();
+            CHECK(static_cast<int64_t>(lps.size()) == ptoks + 1);
+            CHECK(lps[0].type == json::Type::Null);
+            CHECK(lps[1].as_double() < -1.2 && lps[1].as_double() > -1.3);
+            std::printf("[PASS] POST /tokenize, POST /v1/completions (token-ID SSE, ignore_eos, echo+logprobs)\n");
         }
 
         srv2.stop();

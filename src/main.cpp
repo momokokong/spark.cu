@@ -1100,12 +1100,237 @@ public:
         }
     }
 
+    bool compute_prompt_logprobs(int32_t slot_id,
+                                 const std::vector<int32_t>& prompt_ids,
+                                 chonk::PromptLogprobsResult& out) override {
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            if (slot_id < 0 || slot_id >= max_batch_) {
+                out.ok = false;
+                out.error = "Invalid slot_id";
+                return false;
+            }
+            if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) > eng_.options().max_seq_len) {
+                out.ok = false;
+                out.error = "Prompt length out of bounds";
+                return false;
+            }
+            eng_.compute_prompt_logprobs_slot(
+                slot_id, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                out.prompt_logprobs, out.first_token, out.first_token_logprob);
+            auto t1 = std::chrono::steady_clock::now();
+            out.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out.ok = true;
+            return true;
+        } catch (const std::exception& e) {
+            out.ok = false;
+            out.error = e.what()[0] ? std::string(e.what()) : std::string("prompt logprobs failed");
+            return false;
+        } catch (...) {
+            out.ok = false;
+            out.error = "prompt logprobs failed (unknown exception)";
+            return false;
+        }
+    }
+
     int32_t max_batch_size() const override { return max_batch_; }
     int32_t max_mtp_batch_size() const override {
         return std::min({max_batch_, eng_.options().batch_mtp_max_b, chonk::NemoChonkEngine::kMaxMtpBatchSlots});
     }
     void set_scheduler_load_hint(int32_t total_load) override { load_hint_ = total_load; }
     bool supports_batch_prefill() const override { return true; }
+    bool supports_chunked_prefill() const override { return true; }
+
+    chonk::PrefillResult prefill_slot_chunk(int32_t slot_id,
+                                            const std::vector<int32_t>& prompt_ids,
+                                            int32_t chunk_offset,
+                                            int32_t chunk_len,
+                                            bool is_final_chunk,
+                                            const chonk::SamplingParams& sampling,
+                                            const std::vector<chonk::ImageAttachment>& images) override {
+        if (!images.empty()) {
+            if (!is_final_chunk) {
+                chonk::PrefillResult pr;
+                pr.ok = true;
+                return pr;
+            }
+            return prefill_slot(slot_id, prompt_ids, sampling, images);
+        }
+
+        chonk::PrefillResult res;
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            if (slot_id < 0 || slot_id >= max_batch_) {
+                res.ok = false; res.error = "Invalid slot_id"; return res;
+            }
+            const int T_full = static_cast<int>(prompt_ids.size());
+            if (T_full <= 0 || T_full >= eng_.options().max_seq_len) {
+                res.ok = false; res.error = "Prompt length out of bounds"; return res;
+            }
+
+            auto& ss = slots_[slot_id];
+            int cur_off = chunk_offset;
+
+            if (cur_off == 0) {
+                ss.reset_fields();
+                ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
+                                          : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                                             (slot_id * 0x517cc1b727220a95ULL)));
+
+                int initial_cached = 0;
+                bool mtp_valid = false;
+                if (eng_.options().enable_prefix_cache) {
+                    initial_cached = eng_.try_restore_prefix_snapshot_for_slot(slot_id, prompt_ids, &mtp_valid);
+                }
+                ss.chunk_initial_cached = initial_cached;
+                ss.chunk_mtp_cache_valid = mtp_valid;
+                if (initial_cached == 0) {
+                    eng_.reset_slot(slot_id);
+                } else {
+                    res.cached_prefix_tokens = initial_cached;
+                    cur_off = initial_cached;
+                }
+            }
+
+            const bool use_peagle3 = (eng_.peagle3_loaded() && slot_id < 4 && sampling.max_tokens > 1 && load_hint_ <= 1);
+            const bool use_mtp = (!use_peagle3 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
+                                  sampling.max_tokens > 1 && load_hint_ <= max_mtp_batch_size() &&
+                                  slot_id < chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+
+            const int end_off = std::min(T_full, cur_off + std::max(1, chunk_len));
+            const bool final_now = (end_off >= T_full);
+            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
+
+            if (cur_off >= T_full) {
+                // Exact warm prefix-cache hit (0 tokens to prefill!): compute logits from restored last_hidden!
+                eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
+            } else {
+                eng_.prefill_slot(
+                    slot_id,
+                    prompt_ids.data() + cur_off,
+                    end_off - cur_off,
+                    nullptr, nullptr, 0,
+                    /*compute_logits=*/final_now,
+                    /*kv_pos_start=*/cur_off,
+                    /*skip_tail_l43_hint=*/final_now && skip_tail_l43,
+                    /*save_final_snap=*/false,
+                    /*need_full_hidden=*/false);
+            }
+
+            if (!final_now) {
+                auto t1 = std::chrono::steady_clock::now();
+                res.ok = true;
+                res.prompt_tokens = T_full;
+                res.next_chunk_offset = end_off;
+                res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                return res;
+            }
+
+            // Final chunk complete: sample first token and finalize active slot state!
+            int32_t first_tok = 0;
+            if (sampling.temperature <= 0.0f) {
+                first_tok = eng_.argmax_last_logits();
+            } else {
+                int32_t cids[512];
+                float cvals[512];
+                eng_.extract_last_logits_top512(cids, cvals);
+                std::vector<std::pair<int32_t, float>> probs;
+                build_top512_probs(cids, cvals, sampling, probs);
+                first_tok = sample_from_probs(probs, ss.rng);
+            }
+
+            bool prompt_ascii = true;
+            for (int32_t id : prompt_ids) {
+                if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
+            }
+            if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+            ss.allow_shortlist = prompt_ascii;
+            eng_.update_slot_draft_context(slot_id, prompt_ids.data(), T_full);
+            eng_.update_slot_draft_context(slot_id, &first_tok, 1);
+
+            ss.use_mtp = use_mtp;
+            ss.processed_tokens = prompt_ids;
+            ss.last_hidden_row = 0;
+            ss.last_snapped_len = 0;
+            ss.sam.reset();
+            ss.sam.attach_global(&global_sam_);
+            if (eng_.options().enable_prompt_lookup) {
+                ss.sam.feed(ss.processed_tokens);
+                ss.sam.feed_one(first_tok);
+            }
+            ss.peagle3_ctx_len = 0;
+            if (use_peagle3) {
+                const int avail = std::min(T_full - cur_off, eng_.last_prefill_hidden_rows());
+                const int sync_n = std::min(avail, 256);
+                if (sync_n > 0) {
+                    const int sync_pos = T_full - sync_n;
+                    eng_.peagle3_sync_slot(slot_id, sync_n, sync_pos,
+                                           eng_.peagle3_is_ar() ? (ss.processed_tokens.data() + sync_pos) : nullptr,
+                                           /*from_verify_pool=*/false);
+                } else {
+                    const int32_t last_p = ss.processed_tokens.back();
+                    eng_.peagle3_sync_slot(slot_id, 1, T_full - 1,
+                                           eng_.peagle3_is_ar() ? &last_p : nullptr,
+                                           /*from_verify_pool=*/true);
+                }
+                ss.peagle3_ctx_len = T_full;
+            }
+            ss.mtp_pos = 0;
+            bool mtp_synced_exact = false;
+            if (use_mtp) {
+                // Fast bounded trailing-window MTP seeding (<= 512 tokens) -> ~3 ms instead of 500+ ms at 32K, 0.0000 KL!
+                if (cur_off >= T_full && ss.chunk_mtp_cache_valid) {
+                    ss.mtp_pos = T_full - 1;
+                    mtp_synced_exact = true;
+                } else {
+                    const int avail_rows = std::min(T_full - cur_off, eng_.last_prefill_hidden_rows());
+                    const int seed_rows = std::min(avail_rows, 512);
+                    if (seed_rows > 1) {
+                        const int row_off = avail_rows - seed_rows;
+                        const int tok_start = T_full - seed_rows;
+                        eng_.forward_mtp_slot(
+                            slot_id,
+                            ss.processed_tokens.data() + tok_start + 1,
+                            eng_.d_final_hidden() + static_cast<size_t>(row_off) * eng_.config().dim,
+                            seed_rows - 1, 0, false,
+                            eng_.has_eagle3_3tap() ? (eng_.d_eagle3_taps() + static_cast<size_t>(row_off) * 3 * eng_.config().dim) : nullptr);
+                        ss.mtp_pos = seed_rows - 1;
+                    } else {
+                        ss.mtp_pos = 0;
+                    }
+                }
+                ss.n_sync = 1;
+                ss.sync_toks[0] = first_tok;
+            }
+
+            if (eng_.options().enable_prefix_cache && T_full >= 64) {
+                if (T_full - ss.chunk_initial_cached >= 32) {
+                    if (eng_.save_prefix_snapshot_from_slot(
+                            slot_id, ss.cache_key(), eng_.slot_last_hidden(slot_id),
+                            use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
+                        ss.last_snapped_len = T_full;
+                    }
+                } else if (cur_off >= T_full) {
+                    ss.last_snapped_len = T_full;
+                }
+            }
+
+            ss.active = true;
+            auto t1 = std::chrono::steady_clock::now();
+            res.first_token = first_tok;
+            res.prompt_tokens = T_full;
+            res.next_chunk_offset = T_full;
+            res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            res.ok = true;
+        } catch (const std::exception& e) {
+            res.ok = false;
+            res.error = e.what()[0] ? std::string(e.what()) : "chunked prefill failed";
+        } catch (...) {
+            res.ok = false;
+            res.error = "chunked prefill failed (unknown exception)";
+        }
+        return res;
+    }
 
     std::vector<chonk::PrefillResult> prefill_batch(
         const std::vector<chonk::BatchPrefillItem>& items) override {
@@ -1385,7 +1610,7 @@ public:
             }
             int kv_start = initial_cached_prefix;
             // Prefill [kv_start, end) with the embeddings of exactly the [IMG] tokens in that range.
-            const auto prefill_to = [&](int end, bool compute_logits, bool skip_tail) {
+            const auto prefill_to = [&](int end, bool compute_logits, bool skip_tail, bool need_full_hidden = true) {
                 DeviceEmbeds embeds;
                 std::vector<int32_t> img_positions;
                 if (!collect_image_embeds(prompt_imgs, images, kv_start, end, embeds, img_positions, res.error)) return false;
@@ -1399,7 +1624,8 @@ public:
                     compute_logits,
                     kv_start,
                     skip_tail,
-                    /*save_final_snap=*/false);
+                    /*save_final_snap=*/false,
+                    need_full_hidden);
                 return true;
             };
             // Prefill up to `end`, keep the MTP drafter KV in step, and leave a snapshot there.
@@ -1455,18 +1681,19 @@ public:
 
             const int T_rem = T_full - kv_start;
             const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
+            const bool keep_full_hidden = (use_mtp && T_rem <= 2048);
             if (T_rem == 0) {
                 // V9 <5 ms Warm Exact Repeat: snapshot already restored KV pages, FP8 GDP state & ps.last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
             } else {
                 // Close the exact MTP bridge pair (eff_ids[kv_start], h[kv_start - 1]) at mtp_pos = kv_start - 1
                 // BEFORE eng_.prefill_slot() overwrites slot_last_hidden(slot_id)!
-                if (use_mtp && kv_start > 0 && mtp_cache_valid) {
+                if (use_mtp && kv_start > 0 && mtp_cache_valid && keep_full_hidden) {
                     eng_.forward_mtp_slot(
                         slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
                         1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
                 }
-                if (!prefill_to(T_full, /*compute_logits=*/true, skip_tail_l43)) {
+                if (!prefill_to(T_full, /*compute_logits=*/true, skip_tail_l43, keep_full_hidden)) {
                     res.ok = false; return res;
                 }
             }
@@ -1524,8 +1751,24 @@ public:
             ss.mtp_pos = 0;
             bool mtp_synced_exact = false;
             if (use_mtp) {
-                // Fast prefill MTP sync over tail chunk (or full prompt if small) so MTP attention has full prompt KV!
-                if (kv_start == 0) {
+                // Fast prefill MTP sync: full for short prompts (<=2K), bounded trailing 512-tok window for >2K (saves ~100-700 ms TTFT, 0.0000 KL!).
+                if (!keep_full_hidden && T_rem > 0) {
+                    const int avail_rows = std::min(T_rem, eng_.last_prefill_hidden_rows());
+                    const int seed_rows = std::min(avail_rows, 512);
+                    if (seed_rows > 1) {
+                        const int row_off = avail_rows - seed_rows;
+                        const int tok_start = T_full - seed_rows;
+                        eng_.forward_mtp_slot(
+                            slot_id,
+                            ss.processed_tokens.data() + tok_start + 1,
+                            eng_.d_final_hidden() + static_cast<size_t>(row_off) * eng_.config().dim,
+                            seed_rows - 1, 0, false,
+                            eng_.has_eagle3_3tap() ? (eng_.d_eagle3_taps() + static_cast<size_t>(row_off) * 3 * eng_.config().dim) : nullptr);
+                        ss.mtp_pos = seed_rows - 1;
+                    } else {
+                        ss.mtp_pos = 0;
+                    }
+                } else if (kv_start == 0) {
                     if (T_full > 1) {
                         eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + 1, eng_.d_final_hidden(), T_full - 1, 0, false);
                     }
@@ -2476,9 +2719,12 @@ public:
         }
 
         // Check if all active slots can run Batched 1-Graph MTP together (B = 1..batch_mtp_max_b, up to 16/32!)
-        // B = 1..4 supports up to k_draft=3 (M_ver<=16); B = 5..batch_mtp_max_b uses k_draft=1 (B=16 -> M_ver=32 on w2_mlp768_det!)
-        const int k_draft = (B >= 5) ? 1 : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
-                                ? eng_.options().batch_mtp_depth : 3);
+        // B = 1..3 uses k_draft=3 (M_ver<=12); B = 4 uses k_draft=2 (M_ver=12 -> stays on ALL V10 T<=12 fused kernels!);
+        // B = 5..batch_mtp_max_b uses k_draft=1 (B=16 -> M_ver=32 on w2_mlp768_det!).
+        const int k_draft = (B >= 5) ? 1
+                          : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
+                                 ? eng_.options().batch_mtp_depth
+                                 : ((B == 4) ? 2 : 3));
         const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
         const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
         // Wave 5E (Specialist 5): Dynamic Tail MTP Re-Promotion!
@@ -2829,6 +3075,8 @@ private:
         int n_sync = 0;
         int last_hidden_row = 0;
         int last_snapped_len = 0;
+        int chunk_initial_cached = 0;
+        bool chunk_mtp_cache_valid = false;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
         std::vector<int32_t> prompt_key; // cache key of a prompt with images (empty: the tokens are the key)
@@ -2844,6 +3092,8 @@ private:
             n_sync = 0;
             last_hidden_row = 0;
             last_snapped_len = 0;
+            chunk_initial_cached = 0;
+            chunk_mtp_cache_valid = false;
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
             prompt_key.clear();
@@ -3461,6 +3711,8 @@ int main(int argc, char** argv) {
             }
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
+            sched_cfg.prefill_chunk_tokens = 4096;
+            sched_cfg.prefill_token_budget_per_tick = 4096;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
                 std::string_view b = tokenizer.token_bytes(tok, false);
                 return b.find('\n') != std::string_view::npos;
@@ -3499,7 +3751,7 @@ int main(int argc, char** argv) {
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
-                        "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
+                        "  Endpoints: /v1/chat/completions, /v1/completions, /v1/messages, /tokenize, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
                         sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.v10_dyn_morph), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
                         int(eng.peagle3_loaded()), eng.peagle3_block_size(), int(eng.peagle3_is_ar()),

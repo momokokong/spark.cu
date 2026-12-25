@@ -3591,4 +3591,96 @@ __global__ void batch_inc_pos_kernel(
     if (b < B) d_batch_pos[b] += use_sync_len ? d_batch_sync_len[b] : 1;
 }
 
+// Exact FP32 teacher-forced token logprob + argmax over [M, V] logits (for `/v1/completions` echo=true, logprobs=1).
+// Grid = M, Block = 256. If targets[r] >= 0 && targets[r] < V, outputs log_softmax(logits[r])[targets[r]];
+// if targets[r] < 0, outputs log_softmax(logits[r])[argmax[r]]. Always outputs argmax[r].
+__global__ void exact_row_logprobs_and_argmax_f32_kernel(
+    const float* __restrict__ logits,       // [M, V]
+    const int32_t* __restrict__ targets,    // [M] (-1 => score argmax)
+    int V,
+    float* __restrict__ out_logprobs,       // [M]
+    int32_t* __restrict__ out_argmax) {     // [M]
+
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* row = logits + static_cast<size_t>(r) * V;
+
+    float local_max = -INFINITY;
+    int32_t local_idx = 0;
+    for (int j = tid; j < V; j += blockDim.x) {
+        float v = row[j];
+        if (v > local_max || (v == local_max && j < local_idx)) {
+            local_max = v;
+            local_idx = j;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, local_idx, off);
+        if (om > local_max || (om == local_max && oi < local_idx)) {
+            local_max = om;
+            local_idx = oi;
+        }
+    }
+    __shared__ float s_max[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ float s_sum[8];
+    if (lane == 0) {
+        s_max[warp] = local_max;
+        s_idx[warp] = local_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wm = (lane < 8) ? s_max[lane] : -INFINITY;
+        int32_t wi = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float om = __shfl_down_sync(0xFFFFFFFFu, wm, off);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (om > wm || (om == wm && oi < wi)) {
+                wm = om;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_max[0] = wm;
+            s_idx[0] = wi;
+        }
+    }
+    __syncthreads();
+
+    const float row_max = s_max[0];
+    const int32_t row_arg = s_idx[0];
+
+    float local_sum = 0.0f;
+    for (int j = tid; j < V; j += blockDim.x) {
+        local_sum += __expf(row[j] - row_max);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_down_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    if (lane == 0) s_sum[warp] = local_sum;
+    __syncthreads();
+
+    if (warp == 0) {
+        float ws = (lane < 8) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            ws += __shfl_down_sync(0xFFFFFFFFu, ws, off);
+        }
+        if (lane == 0) {
+            const float lse = row_max + logf(fmaxf(ws, 1e-38f));
+            const int32_t tgt = targets[r];
+            const float tgt_logit = (tgt >= 0 && tgt < V) ? row[tgt] : row_max;
+            out_logprobs[r] = tgt_logit - lse;
+            out_argmax[r] = row_arg;
+        }
+    }
+}
+
 } // namespace chonk::kernels

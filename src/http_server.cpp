@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -700,6 +701,21 @@ void HttpServer::dispatch_generation(const GenerationRequest& req,
     }
 }
 
+bool HttpServer::dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                          PromptLogprobsResult& out) {
+    if (scheduler_ != nullptr) {
+        return scheduler_->compute_prompt_logprobs(prompt_ids, out);
+    }
+    if (prompt_logprobs_fn_) {
+        std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
+        if (cfg_.serialize_generation) gen_lock.lock();
+        return prompt_logprobs_fn_(prompt_ids, out);
+    }
+    out.ok = false;
+    out.error = "Prompt logprobs not supported by this backend";
+    return false;
+}
+
 void HttpServer::record_metrics(const GenerationStats& st) {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
@@ -836,6 +852,14 @@ void HttpServer::handle_client(int client_fd) {
         handle_metrics(client_fd, want_json);
         return;
     }
+    if (req.method == "POST" && req.path == "/tokenize") {
+        handle_tokenize(client_fd, req.body);
+        return;
+    }
+    if (req.method == "POST" && req.path == "/v1/completions") {
+        handle_completions(client_fd, req.body);
+        return;
+    }
     if (req.method == "POST" && req.path == "/v1/chat/completions") {
         handle_chat_completions(client_fd, req.body);
         return;
@@ -953,6 +977,377 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
 }
 
 // ---------------------------------------------------------------------------
+// POST /tokenize (vLLM-compatible Tekken v15 tokenization endpoint)
+// ---------------------------------------------------------------------------
+
+void HttpServer::handle_tokenize(int fd, const std::string& body) {
+    json::Value root;
+    try {
+        root = json::parse(body);
+        if (!root.is_object()) throw std::runtime_error("root must be JSON object");
+    } catch (const std::exception& e) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", e.what());
+        return;
+    }
+
+    const auto* pv = root.get("prompt");
+    if (!pv || !pv->is_string()) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt must be a string");
+        return;
+    }
+    bool add_special = true;
+    if (const auto* as = root.get("add_special_tokens"); as && as->is_bool()) {
+        add_special = as->b_val;
+    }
+
+    std::vector<int32_t> tokens = tokenizer_.encode(pv->s_val, /*add_bos=*/add_special, /*add_eos=*/false);
+    std::string resp;
+    resp.reserve(tokens.size() * 8 + 64);
+    resp += "{\"tokens\":[";
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) resp.push_back(',');
+        resp += std::to_string(tokens[i]);
+    }
+    resp += "],\"count\":";
+    resp += std::to_string(tokens.size());
+    resp += ",\"max_model_len\":";
+    resp += std::to_string(cfg_.max_model_len);
+    resp += "}";
+    send_http_response(fd, 200, "OK", "application/json", resp);
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/completions (OpenAI Completions: string/token-ID prompts, SSE,
+//                       ignore_eos, and teacher-forced echo/prompt_logprobs)
+// ---------------------------------------------------------------------------
+
+void HttpServer::handle_completions(int fd, const std::string& body) {
+    json::Value root;
+    try {
+        root = json::parse(body);
+        if (!root.is_object()) throw std::runtime_error("root must be JSON object");
+    } catch (const std::exception& e) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", e.what());
+        return;
+    }
+
+    GenerationRequest req;
+    const uint64_t seq = req_seq_.fetch_add(1);
+    req.request_id = "cmpl-" + std::to_string(now_epoch_sec()) + "-" + std::to_string(seq);
+    req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
+    req.stream = root.has("stream") ? root.at("stream").as_bool(false) : false;
+    req.enable_think_guard = false; // Raw completions never inject [/THINK] Think-Guard.
+
+    if (const auto* so = root.get("stream_options"); so && so->is_object()) {
+        if (const auto* iu = so->get("include_usage")) req.include_usage = iu->as_bool(true);
+    }
+
+    const json::Value* sp_obj = root.get("sampling_params");
+    auto get_num = [&](const char* key) -> const json::Value* {
+        if (const auto* v = root.get(key); v && v->is_number()) return v;
+        if (sp_obj && sp_obj->is_object()) {
+            if (const auto* v = sp_obj->get(key); v && v->is_number()) return v;
+        }
+        return nullptr;
+    };
+
+    req.sampling.temperature = 0.0f;
+    if (const auto* v = get_num("temperature"))
+        req.sampling.temperature = static_cast<float>(v->as_double(0.0));
+    if (const auto* v = get_num("top_p"))
+        req.sampling.top_p = static_cast<float>(v->as_double(1.0));
+    if (const auto* v = get_num("min_p"))
+        req.sampling.min_p = static_cast<float>(v->as_double(0.0));
+    if (const auto* v = get_num("top_k"))
+        req.sampling.top_k = static_cast<int32_t>(v->as_int(0));
+
+    req.sampling.max_tokens = 16;
+    bool explicit_max_tokens = false;
+    if (const auto* v = root.get("max_tokens"); v && v->is_number()) {
+        req.sampling.max_tokens = static_cast<int32_t>(v->as_int(16));
+        explicit_max_tokens = true;
+    } else if (const auto* v2 = root.get("max_completion_tokens"); v2 && v2->is_number()) {
+        req.sampling.max_tokens = static_cast<int32_t>(v2->as_int(16));
+        explicit_max_tokens = true;
+    }
+    if (const auto* v = get_num("seed"))
+        req.sampling.seed = v->as_int(-1);
+    if (const auto* v = root.get("ignore_eos"); v && v->is_bool()) {
+        req.sampling.ignore_eos = v->b_val;
+    } else if (sp_obj && sp_obj->is_object()) {
+        if (const auto* v2 = sp_obj->get("ignore_eos"); v2 && v2->is_bool()) {
+            req.sampling.ignore_eos = v2->b_val;
+        }
+    }
+
+    const bool want_echo = root.has("echo") && root.at("echo").as_bool(false);
+    bool want_logprobs = false;
+    if (const auto* lp = root.get("logprobs")) {
+        if (lp->is_bool()) want_logprobs = lp->b_val;
+        else if (lp->is_number()) want_logprobs = (lp->as_int(0) > 0);
+    }
+    bool want_prompt_logprobs = false;
+    if (const auto* plp = root.get("prompt_logprobs")) {
+        if (plp->is_number() && plp->as_int(-1) >= 0) want_prompt_logprobs = true;
+        else if (plp->is_bool() && plp->b_val) want_prompt_logprobs = true;
+    }
+
+    const auto* pv = root.get("prompt");
+    if (!pv) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt is required");
+        return;
+    }
+
+    const bool has_add_special = (root.get("add_special_tokens") != nullptr && root.at("add_special_tokens").is_bool());
+    std::string raw_prompt_text;
+    if (pv->is_string()) {
+        const bool add_special = has_add_special ? root.at("add_special_tokens").b_val : true;
+        raw_prompt_text = pv->s_val;
+        req.prompt_ids = tokenizer_.encode(pv->s_val, /*add_bos=*/add_special, /*add_eos=*/false);
+    } else if (pv->is_array() && !pv->a_val.empty()) {
+        if (pv->a_val[0].is_number()) {
+            const bool add_special = has_add_special ? root.at("add_special_tokens").b_val : false;
+            req.prompt_ids.reserve(pv->a_val.size() + (add_special ? 1u : 0u));
+            if (add_special) req.prompt_ids.push_back(tokenizer_.special().bos);
+            for (const auto& el : pv->a_val) {
+                if (!el.is_number()) {
+                    send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt token IDs must be integers");
+                    return;
+                }
+                const int64_t tid = el.as_int(-1);
+                if (tid < 0 || tid >= tokenizer_.vocab_size()) {
+                    send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt token ID out of range");
+                    return;
+                }
+                req.prompt_ids.push_back(static_cast<int32_t>(tid));
+            }
+        } else if (pv->a_val[0].is_string()) {
+            const bool add_special = has_add_special ? root.at("add_special_tokens").b_val : true;
+            raw_prompt_text = pv->a_val[0].s_val;
+            req.prompt_ids = tokenizer_.encode(raw_prompt_text, /*add_bos=*/add_special, /*add_eos=*/false);
+        } else {
+            send_json_error(fd, 400, "Bad Request", "invalid_request_error", "unsupported prompt array element type");
+            return;
+        }
+    } else {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt must be a non-empty string or token-ID array");
+        return;
+    }
+
+    if (req.prompt_ids.empty()) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt tokenized to zero tokens");
+        return;
+    }
+
+    const int32_t limit = cfg_.max_model_len;
+    const int32_t prompt_toks = static_cast<int32_t>(req.prompt_ids.size());
+    if (!explicit_max_tokens && prompt_toks < limit &&
+        static_cast<int64_t>(prompt_toks) + static_cast<int64_t>(req.sampling.max_tokens) > static_cast<int64_t>(limit)) {
+        req.sampling.max_tokens = std::max<int32_t>(1, limit - prompt_toks);
+    }
+    if (prompt_toks >= limit ||
+        static_cast<int64_t>(prompt_toks) + static_cast<int64_t>(req.sampling.max_tokens) > static_cast<int64_t>(limit)) {
+        std::string msg =
+            "This model's maximum context length is " + std::to_string(limit) +
+            " tokens. However, your prompt resulted in " + std::to_string(prompt_toks) +
+            " tokens (" + std::to_string(prompt_toks) + " + " +
+            std::to_string(req.sampling.max_tokens) + " > " + std::to_string(limit) +
+            " exceed context limit). Please reduce the length of the prompt or completion.";
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", msg);
+        return;
+    }
+
+    const int64_t created = now_epoch_sec();
+
+    // Teacher-forced prompt logprobs path (`echo=true, logprobs=1` or `prompt_logprobs>=0`)
+    if ((want_echo && want_logprobs) || want_prompt_logprobs) {
+        PromptLogprobsResult lp_res;
+        if (!dispatch_prompt_logprobs(req.prompt_ids, lp_res) || !lp_res.ok) {
+            send_json_error(fd, 501, "Not Implemented", "server_error",
+                            lp_res.error.empty() ? "prompt logprobs not supported" : lp_res.error);
+            return;
+        }
+
+        GenerationStats st;
+        st.prompt_tokens = prompt_toks;
+        st.completion_tokens = 1;
+        st.prefill_ms = lp_res.prefill_ms;
+        st.finish_reason = "length";
+        record_metrics(st);
+
+        std::string first_piece;
+        {
+            StreamingUtf8Decoder u;
+            u.push(tokenizer_.token_bytes(lp_res.first_token, /*skip_special_tokens=*/false), first_piece);
+            u.flush(first_piece);
+        }
+        std::string out_text = want_echo ? (raw_prompt_text + first_piece) : first_piece;
+
+        std::string resp;
+        resp.reserve(static_cast<size_t>(prompt_toks) * 24 + out_text.size() + 512);
+        resp += "{\"id\":" + json_quote(req.request_id);
+        resp += ",\"object\":\"text_completion\",\"created\":" + std::to_string(created);
+        resp += ",\"model\":" + json_quote(req.model);
+        resp += ",\"choices\":[{\"index\":0,\"text\":";
+        append_json_escaped(resp, out_text);
+        resp += ",\"logprobs\":{\"tokens\":[";
+        std::string safe_tok;
+        for (int32_t i = 0; i < prompt_toks; ++i) {
+            if (i > 0) resp.push_back(',');
+            safe_tok.clear();
+            StreamingUtf8Decoder u;
+            u.push(tokenizer_.token_bytes(req.prompt_ids[static_cast<size_t>(i)], false), safe_tok);
+            u.flush(safe_tok);
+            append_json_escaped(resp, safe_tok);
+        }
+        resp.push_back(',');
+        append_json_escaped(resp, first_piece);
+        resp += "],\"token_logprobs\":[";
+        char numbuf[48];
+        for (size_t i = 0; i < lp_res.prompt_logprobs.size(); ++i) {
+            if (i > 0) resp.push_back(',');
+            float v = lp_res.prompt_logprobs[i];
+            if (!std::isfinite(v)) {
+                resp += "null";
+            } else {
+                std::snprintf(numbuf, sizeof(numbuf), "%.7g", static_cast<double>(v));
+                resp += numbuf;
+            }
+        }
+        resp.push_back(',');
+        if (!std::isfinite(lp_res.first_token_logprob)) {
+            resp += "null";
+        } else {
+            std::snprintf(numbuf, sizeof(numbuf), "%.7g", static_cast<double>(lp_res.first_token_logprob));
+            resp += numbuf;
+        }
+        resp += "]},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":";
+        resp += std::to_string(prompt_toks);
+        resp += ",\"completion_tokens\":1,\"total_tokens\":";
+        resp += std::to_string(prompt_toks + 1);
+        resp += ",\"prompt_tokens_details\":{\"cached_tokens\":0}}}";
+        send_http_response(fd, 200, "OK", "application/json", resp);
+        return;
+    }
+
+    GenerationStats stats;
+    stats.prompt_tokens = prompt_toks;
+
+    if (!req.stream) {
+        std::vector<int32_t> generated_ids;
+        generated_ids.reserve(static_cast<size_t>(std::max(1, req.sampling.max_tokens)));
+        dispatch_generation(req, [&](int32_t id) -> bool {
+            generated_ids.push_back(id);
+            return running_.load(std::memory_order_relaxed);
+        }, stats);
+        if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        if (stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
+            // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
+            stats.completion_tokens = 1;
+        }
+        record_metrics(stats);
+
+        if (!stats.error.empty()) {
+            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            return;
+        }
+
+        std::string text = tokenizer_.decode(generated_ids, /*skip_special_tokens=*/false);
+        if (want_echo && !raw_prompt_text.empty()) text = raw_prompt_text + text;
+
+        std::string resp;
+        resp.reserve(text.size() + 384);
+        resp += "{\"id\":" + json_quote(req.request_id);
+        resp += ",\"object\":\"text_completion\",\"created\":" + std::to_string(created);
+        resp += ",\"model\":" + json_quote(req.model);
+        resp += ",\"choices\":[{\"index\":0,\"text\":";
+        append_json_escaped(resp, text);
+        resp += ",\"logprobs\":null,\"finish_reason\":" + json_quote(stats.finish_reason);
+        resp += "}],\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens);
+        resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
+        resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
+        resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens));
+        resp += "}}}";
+        send_http_response(fd, 200, "OK", "application/json", resp);
+        return;
+    }
+
+    // Streaming SSE path for /v1/completions (RigMark prefill & OpenAI completions)
+    if (!begin_sse_response(fd)) return;
+
+    const std::string chunk_hdr =
+        "{\"id\":" + json_quote(req.request_id) +
+        ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+        ",\"model\":" + json_quote(req.model);
+
+    bool client_ok = true;
+    StreamingUtf8Decoder utf8;
+    std::string piece;
+    std::string sse_buf;
+    sse_buf.reserve(chunk_hdr.size() + 256);
+
+    auto emit_text = [&](std::string_view txt) {
+        if (!client_ok || txt.empty()) return;
+        sse_buf.clear();
+        sse_buf += "data: ";
+        sse_buf += chunk_hdr;
+        sse_buf += ",\"choices\":[{\"text\":";
+        append_json_escaped(sse_buf, txt);
+        sse_buf += ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+        client_ok = send_all(fd, sse_buf);
+    };
+
+    dispatch_generation(req, [&](int32_t token_id) -> bool {
+        if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
+        if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
+        piece.clear();
+        utf8.push(tokenizer_.token_bytes(token_id, /*skip_special_tokens=*/false), piece);
+        if (!piece.empty()) emit_text(piece);
+        return client_ok;
+    }, stats);
+
+    if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    record_metrics(stats);
+
+    if (!stats.error.empty()) {
+        if (client_ok) {
+            std::string err_payload =
+                "{\"error\":{\"message\":" + json_quote(stats.error) +
+                ",\"type\":\"server_error\",\"code\":\"internal_error\"}}";
+            send_sse_data(fd, err_payload);
+            send_sse_data(fd, "[DONE]");
+        }
+        return;
+    }
+
+    piece.clear();
+    utf8.flush(piece);
+    if (!piece.empty()) emit_text(piece);
+
+    if (client_ok) {
+        std::string finish_chunk =
+            chunk_hdr + ",\"choices\":[{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
+            json_quote(stats.finish_reason) + "}]}";
+        client_ok = send_sse_data(fd, finish_chunk);
+
+        if (client_ok && req.include_usage) {
+            std::string usage_chunk =
+                chunk_hdr + ",\"choices\":[],\"usage\":{\"prompt_tokens\":" +
+                std::to_string(stats.prompt_tokens) +
+                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
+                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" +
+                std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
+            client_ok = send_sse_data(fd, usage_chunk);
+        }
+
+        if (client_ok) {
+            send_sse_data(fd, "[DONE]");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
 // ---------------------------------------------------------------------------
 
@@ -1011,6 +1406,13 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     if (const auto* v = get_num("seed"))
         req.sampling.seed = v->as_int(-1);
+    if (const auto* v = root.get("ignore_eos"); v && v->is_bool()) {
+        req.sampling.ignore_eos = v->b_val;
+    } else if (sp_obj && sp_obj->is_object()) {
+        if (const auto* v2 = sp_obj->get("ignore_eos"); v2 && v2->is_bool()) {
+            req.sampling.ignore_eos = v2->b_val;
+        }
+    }
     const json::Value* stop_v = root.get("stop");
     if (!stop_v && sp_obj && sp_obj->is_object()) stop_v = sp_obj->get("stop");
     if (stop_v) {
@@ -1259,7 +1661,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     dispatch_generation(req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
-        if (token_id == tokenizer_.special().eos) return false;
+        if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok;
     }, stats);
@@ -1656,7 +2058,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     dispatch_generation(req, [&](int32_t token_id) -> bool {
         if (!client_ok || !running_.load(std::memory_order_relaxed)) return false;
-        if (token_id == tokenizer_.special().eos) return false;
+        if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok;
     }, stats);

@@ -128,6 +128,17 @@ public:
 
     // Free KV / recurrent state for `slot_id` (and optionally save prefix snapshot).
     virtual void free_slot(int32_t slot_id) = 0;
+
+    // Optional: teacher-forced prompt logprobs for `/v1/completions` (`echo=true, logprobs=1`).
+    virtual bool compute_prompt_logprobs(int32_t slot_id,
+                                         const std::vector<int32_t>& prompt_ids,
+                                         PromptLogprobsResult& out) {
+        (void)slot_id;
+        (void)prompt_ids;
+        out.ok = false;
+        out.error = "Prompt logprobs not supported by this backend";
+        return false;
+    }
 };
 
 struct SchedulerConfig {
@@ -263,6 +274,8 @@ public:
     uint64_t waiting_count() const override {
         return waiting_count_.load(std::memory_order_relaxed);
     }
+    bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                 PromptLogprobsResult& out) override;
 
     SchedulerStats stats() const;
 
@@ -309,10 +322,19 @@ private:
     std::atomic<uint64_t> next_seq_{1};
     std::thread worker_thread_;
 
+    struct PromptLogprobsTask {
+        std::vector<int32_t> prompt_ids;
+        PromptLogprobsResult result;
+        bool done = false;
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+
     // Lock-minimized waiting queue (held only during push/pop, NEVER during backend calls!)
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<RequestHandle::SharedState>> waiting_queue_;
+    std::deque<std::shared_ptr<PromptLogprobsTask>> prompt_lp_queue_;
 
     // Slot tracking (owned exclusively by scheduler_loop thread; dynamically sized to max_batch_)
     std::vector<bool> slot_in_use_;

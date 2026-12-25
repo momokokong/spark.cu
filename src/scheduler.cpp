@@ -202,8 +202,29 @@ void ContinuousBatchScheduler::submit_and_stream_request(const GenerationRequest
     if (sreq.sampling.reasoning_effort.empty()) {
         sreq.sampling.reasoning_effort = req.format_opts.reasoning_effort;
     }
-    sreq.enable_think_guard = cfg_.enable_think_guard;
+    sreq.enable_think_guard = cfg_.enable_think_guard && req.enable_think_guard;
     submit_and_stream(std::move(sreq), emit_token, stats_out);
+}
+
+bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
+                                                       PromptLogprobsResult& out) {
+    if (!running_.load(std::memory_order_acquire)) {
+        out.ok = false;
+        out.error = "Scheduler not running";
+        return false;
+    }
+    auto task = std::make_shared<PromptLogprobsTask>();
+    task->prompt_ids = prompt_ids;
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex_);
+        prompt_lp_queue_.push_back(task);
+    }
+    queue_cv_.notify_one();
+
+    std::unique_lock<std::mutex> lk(task->mu);
+    task->cv.wait(lk, [&]() { return task->done; });
+    out = std::move(task->result);
+    return out.ok;
 }
 
 SchedulerStats ContinuousBatchScheduler::stats() const {
@@ -512,7 +533,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
             finish_slot(slot, "stop", true);
             return false;
         }
-        if (tok == eos_id) {
+        if (tok == eos_id && !slot.desc.sampling.ignore_eos) {
             finish_slot(slot, "stop", false);
             return false;
         }
@@ -598,7 +619,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
         // Fast single-lock path: coalesce prompt stats + first_token emission into ONE lock when not using on_token!
         auto& sst = slot.state;
         const bool alive = sst->client_alive.load(std::memory_order_acquire);
-        if (!alive || first_token == eos_id) {
+        if (!alive || (first_token == eos_id && !slot.desc.sampling.ignore_eos)) {
             {
                 std::lock_guard<std::mutex> lk(sst->mu);
                 sst->stats.prompt_tokens = p_len;
@@ -666,7 +687,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
 
     auto step_one_prefill_chunk = [&](PrefillingSlot& ps) -> int32_t {
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
-        const int32_t this_len = std::min(rem, chunk_sz);
+        // Interleave at fine `chunk_sz` (e.g. 2048 tok ~0.3s) whenever decode streams are active;
+        // run full 8192-tok chunks when solo so cold prefill pays zero chunking tax!
+        const int32_t eff_chunk_sz = active.empty() ? std::max<int32_t>(chunk_sz, 8192) : chunk_sz;
+        const int32_t this_len = std::min(rem, eff_chunk_sz);
         const bool is_final = (ps.chunk_offset + this_len >= ps.prompt_tokens);
 
         const int64_t tc0 = now_steady_us();
@@ -742,6 +766,48 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                [](const PrefillingSlot& p) { return p.done; }),
                 prefilling.end());
             prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
+        }
+
+        // 1b. Serve teacher-forced prompt logprobs tasks (e.g. `/v1/completions` echo=true, logprobs=1)
+        //     safely on the scheduler thread whenever a physical slot is free.
+        while (running_.load(std::memory_order_acquire) &&
+               static_cast<int32_t>(active.size() + prefilling.size()) < max_batch_) {
+            std::shared_ptr<PromptLogprobsTask> lp_task;
+            {
+                std::lock_guard<std::mutex> lk(queue_mutex_);
+                if (!prompt_lp_queue_.empty()) {
+                    lp_task = std::move(prompt_lp_queue_.front());
+                    prompt_lp_queue_.pop_front();
+                }
+            }
+            if (!lp_task) break;
+            const int32_t sid = alloc_free_slot();
+            if (sid < 0) {
+                std::lock_guard<std::mutex> lk(queue_mutex_);
+                prompt_lp_queue_.push_front(std::move(lp_task));
+                break;
+            }
+            PromptLogprobsResult res;
+            try {
+                backend_.compute_prompt_logprobs(sid, lp_task->prompt_ids, res);
+            } catch (const std::exception& e) {
+                res.ok = false;
+                res.error = e.what()[0] ? std::string(e.what()) : std::string("prompt logprobs failed");
+            } catch (...) {
+                res.ok = false;
+                res.error = "prompt logprobs failed (unknown exception)";
+            }
+            try {
+                backend_.free_slot(sid);
+            } catch (...) {
+            }
+            slot_in_use_[static_cast<size_t>(sid)] = false;
+            {
+                std::lock_guard<std::mutex> lk(lp_task->mu);
+                lp_task->result = std::move(res);
+                lp_task->done = true;
+            }
+            lp_task->cv.notify_all();
         }
 
         // 2. SRPT Admission + Non-Blocking Chunked Prefill Interleaving + V9/V10 Packed Batch Prefill
@@ -969,9 +1035,15 @@ void ContinuousBatchScheduler::scheduler_loop() {
 
                 total_admitted_.fetch_add(1, std::memory_order_relaxed);
 
-                // Chunk long prompts (> prefill_chunk_tokens) whenever backend supports chunking!
+                // Chunk long prompts whenever backend supports chunking:
+                // - When active decode streams exist (or waiting peers): chunk anything > chunk_sz (2048) to keep decode gaps <0.4s.
+                // - When solo idle: only chunk prompts > 8192 so Cold 8K stays single-shot!
                 const int32_t prompt_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
-                if (backend_chunked && prompt_len > chunk_sz && next_st->req.images.empty()) {
+                const int32_t admit_thresh =
+                    (active.empty() && prefilling.empty() && waiting_count_.load(std::memory_order_relaxed) == 0)
+                        ? std::max<int32_t>(chunk_sz, 8192)
+                        : chunk_sz;
+                if (backend_chunked && prompt_len > admit_thresh && next_st->req.images.empty()) {
                     PrefillingSlot ps;
                     ps.slot_id = sid;
                     ps.state = std::move(next_st);
@@ -1073,6 +1145,20 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
                 prefilling.clear();
                 prefilling_slots_count_.store(0, std::memory_order_relaxed);
+                {
+                    std::deque<std::shared_ptr<PromptLogprobsTask>> leftover;
+                    {
+                        std::lock_guard<std::mutex> lk(queue_mutex_);
+                        leftover.swap(prompt_lp_queue_);
+                    }
+                    for (auto& t : leftover) {
+                        std::lock_guard<std::mutex> tlk(t->mu);
+                        t->result.ok = false;
+                        t->result.error = "server shutting down";
+                        t->done = true;
+                        t->cv.notify_all();
+                    }
+                }
                 break;
             }
             if (!prefilling.empty()) {
@@ -1080,7 +1166,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
             }
             std::unique_lock<std::mutex> lk(queue_mutex_);
             queue_cv_.wait(lk, [&]() {
-                return !waiting_queue_.empty() || !running_.load(std::memory_order_acquire);
+                return !waiting_queue_.empty() || !prompt_lp_queue_.empty() || !running_.load(std::memory_order_acquire);
             });
             continue;
         }
@@ -1195,7 +1281,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     finish_cancelled = true;
                     return false;
                 }
-                if (tok == eos_id) {
+                if (tok == eos_id && !slot.desc.sampling.ignore_eos) {
                     finish_reason = "stop";
                     finish_cancelled = false;
                     return false;

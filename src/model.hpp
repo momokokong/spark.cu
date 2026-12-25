@@ -928,7 +928,22 @@ public:
         bool compute_logits = true,
         int kv_pos_start = 0,
         bool skip_tail_l43_hint = false,
-        bool save_final_snap = true);
+        bool save_final_snap = true,
+        bool need_full_hidden = true);
+
+    // Exact teacher-forced prompt logprobs over [0..T-1] using chunked trunk + w_lm_head_ (O(1) VRAM!).
+    // Populates `out_prompt_lps` (size T, index 0 = NaN, index i = log P(tokens[i] | tokens[0..i-1])),
+    // plus greedy `out_first_token` and `out_first_token_lp` after position T-1.
+    void compute_prompt_logprobs_slot(
+        int slot,
+        const int32_t* tokens,
+        int T,
+        std::vector<float>& out_prompt_lps,
+        int32_t& out_first_token,
+        float& out_first_token_lp);
+
+    // Number of valid trailing hidden rows stored in d_final_hidden_ after the last prefill_slot() call.
+    int last_prefill_hidden_rows() const { return last_prefill_hidden_rows_; }
 
     // V9 Packed Multi-Prompt Shared-Trunk Prefill (packs B short text prompts up to T_sum <= 2048 into 1 MoE pass!)
     // Writes last hidden for each slot into slot verify pool [slot, 0], populates KV/GDP, and runs batched LM head!
@@ -1602,6 +1617,7 @@ private:
     static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
     int hidden_cap_tokens_ = 0;
+    int last_prefill_hidden_rows_ = 0;
     void ensure_scratch(int T);
     void ensure_hidden_capacity(int total_T);
     void ensure_prefill_w_buf();
@@ -1973,7 +1989,8 @@ private:
     int mtp_w2_scan_rows(bool allow_shortlist, int slot = -1) const {
         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
         if (!allow_shortlist) return Vd;
-        const int base = trunk_w2_scan_rows(true);
+        const int base = (draft_shortlist_band0_size_ > 0 && draft_shortlist_band0_size_ < Vd)
+                             ? draft_shortlist_band0_size_ : Vd;
         int cut = (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
         if (slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot] &&
             draft_shortlist_latin_size_ > cut && draft_shortlist_latin_size_ <= base) {
