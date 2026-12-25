@@ -51,7 +51,7 @@ int main() {
         CHECK(d_novel.len == 0 && d_novel.match_len == 0);
         CHECK(sam.current_match_len() == 0);
 
-        // 1b. Repeated OpenClaw JSON tool-call pattern + adaptive draft length (3 -> 3, 4..5 -> 5, >=6 -> 8)
+        // 1b. Repeated OpenClaw JSON tool-call pattern + adaptive draft length (3 -> 3, 4..5 -> 6, >=6 -> 8)
         // Pattern: [2001..2008] followed by continuation [3001..3010]
         sam.reset();
         std::vector<int32_t> prompt = {
@@ -73,15 +73,15 @@ int main() {
         CHECK(d3.len == 3);
         CHECK(d3.tokens[0] == 2004 && d3.tokens[1] == 2005 && d3.tokens[2] == 2006);
 
-        // Feed 4th & 5th tokens (match_len == 4, 5) -> adaptive length caps at 5 tokens!
+        // Feed 4th & 5th tokens (match_len == 4, 5) -> adaptive length caps at 6 tokens!
         sam.feed_one(2004);
         auto d4 = sam.propose(8, 3);
-        CHECK(d4.match_len == 4 && d4.len == 5);
+        CHECK(d4.match_len == 4 && d4.len == 6);
         CHECK(d4.tokens[0] == 2005 && d4.tokens[4] == 3001);
 
         sam.feed_one(2005);
         auto d5 = sam.propose(8, 3);
-        CHECK(d5.match_len == 5 && d5.len == 5);
+        CHECK(d5.match_len == 5 && d5.len == 6);
         CHECK(d5.tokens[0] == 2006 && d5.tokens[4] == 3002);
 
         // Feed 6th..8th tokens (match_len >= 6) -> adaptive length reaches full max_draft = 8!
@@ -112,11 +112,11 @@ int main() {
         sam.feed(sql_hist);
         auto d_rec = sam.propose(8, 3);
         CHECK(d_rec.match_len == 4);
-        CHECK(d_rec.len == 5); // adaptive cap for match_len=4 is 5 (6001..6004, 8804)
+        CHECK(d_rec.len == 6); // adaptive cap for match_len=4 is 6 (6001..6004, 8804, 8805)
         CHECK(d_rec.tokens[0] == 6001 && d_rec.tokens[1] == 6002 &&
               d_rec.tokens[2] == 6003 && d_rec.tokens[3] == 6004);
 
-        std::printf("[PASS] Test 1: Exactness, zero self-match, adaptive length (3/5/8) & recency preference\n");
+        std::printf("[PASS] Test 1: Exactness, zero self-match, adaptive length (3/6/8) & recency preference\n");
     }
 
     // -----------------------------------------------------------------------
@@ -155,7 +155,7 @@ int main() {
         sam.feed_one(888);
         auto d4 = sam.propose(8, 3);
         CHECK(d4.match_len == 4);
-        CHECK(d4.len == 5); // adaptive cap for match_len=4 is 5
+        CHECK(d4.len == 6); // adaptive cap for match_len=4 is 6
         CHECK(d4.tokens[0] == 801 && d4.tokens[1] == 802 &&
               d4.tokens[2] == 803 && d4.tokens[3] == 804 && d4.tokens[4] == 805);
 
@@ -170,7 +170,7 @@ int main() {
         sam_ro.advance_cursor(cur, 888);
         CHECK(cur.match_len == 4);
         auto dc = sam_ro.propose_from_cursor(cur, 8, 3);
-        CHECK(dc.match_len == 4 && dc.len == 5);
+        CHECK(dc.match_len == 4 && dc.len == 6);
         CHECK(dc.tokens[0] == 801 && dc.tokens[4] == 805);
 
         std::printf("[PASS] Test 2: Variable-length suffix fallback (10-tok mismatch -> 4-tok link backoff)\n");
