@@ -47,6 +47,13 @@
 
 namespace chonk {
 
+// Indexer pipeline switch. The streaming pipeline (no score row) is the default:
+// measured faster at long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1
+// restores the row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
+static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr);
+// Row-based path only: use the block-bound shortlist select instead of the fast select.
+static const bool g_use_shortlist = (std::getenv("SPARK_SHORTLIST") != nullptr);
+
 using namespace chonk::kernels;
 
 #define CHONK_CUDA_CHECK(call)                                                           \
@@ -1359,7 +1366,8 @@ void NemoChonkEngine::free_scratch() {
     f(d_gdp_qkvz_); f(d_gdp_ab_); f(d_gdp_y_);
     f(d_dsa_qkv_); f(d_dsa_q_); f(d_dsa_k_); f(d_dsa_v_); f(d_dsa_o_);
     f(d_idx_qin_); f(d_idx_q_); f(d_idx_k_raw_); f(d_idx_k_); f(d_idx_w_);
-    f(d_idx_q_fp8_); f(d_idx_w_tilde_); f(d_idx_scores_); f(d_idx_topk_); f(d_idx_topk_len_);
+    f(d_idx_q_fp8_); f(d_idx_w_tilde_); f(d_idx_scores_); f(d_idx_blockmax_); f(d_idx_topk_); f(d_idx_topk_len_);
+    f(d_idx_pilot_); f(d_idx_tau_ord_); f(d_idx_repair_); f(d_idx_cand_); f(d_idx_cand_cnt_);
     f(d_router_logits_); f(d_topk_ids_); f(d_topk_w_);
     f(d_lat_in_bf16_); f(d_lat_in_f32_); f(d_lat_in_h_); f(d_moe_h_mid_); f(d_moe_h_mid_h_);
     f(d_lat_out_f32_); f(d_lat_out_bf16_); f(d_lat_normed_);
@@ -4596,6 +4604,12 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_idx_q_fp8_, B * 512);
     alloc_t(d_idx_w_tilde_, B * 4);
     alloc_t(d_idx_scores_, std::min<size_t>(B, kIdxScoreTile) * static_cast<size_t>(opts_.max_seq_len));
+    alloc_t(d_idx_blockmax_, std::min<size_t>(B, kIdxScoreTile) * static_cast<size_t>((opts_.max_seq_len + 4095) >> 12));
+    alloc_t(d_idx_pilot_, std::min<size_t>(B, kIdxScoreTile) * kIdxPilotStride);
+    alloc_t(d_idx_tau_ord_, std::min<size_t>(B, kIdxScoreTile));
+    alloc_t(d_idx_repair_, std::min<size_t>(B, kIdxScoreTile));
+    alloc_t(d_idx_cand_, std::min<size_t>(B, kIdxScoreTile) * kIdxCandCap); // uint64_t (key, idx) pairs
+    alloc_t(d_idx_cand_cnt_, std::min<size_t>(B, kIdxScoreTile));
     alloc_t(d_idx_topk_, B * 2048);
     alloc_t(d_idx_topk_len_, B);
 
@@ -5466,11 +5480,9 @@ bool NemoChonkEngine::save_prefix_snapshot_into(
     const int need_pages = (static_cast<int>(tokens.size()) + kKvPageSize - 1) / kKvPageSize;
     if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return false;
 
-    // A single long prompt must never pin most of the pool: cap snapshots at 64K tokens and at
-    // 1/8 of the pool. Long prompts are re-prefilled instead of starving every other conversation.
-    static constexpr int kSnapshotTokenBudget = 65536;
-    if (static_cast<int>(tokens.size()) > kSnapshotTokenBudget) return false;
-    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 8) return false;
+    // A single long prompt must never pin most of the pool: cap snapshots at the model context
+    // length and at 1/4 of the pool (auto pool is >=4*max_seq, so full multi-turn prefixes fit).
+    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 4) return false;
 
     ensure_prefix_slot_allocated(pslot);
     auto& ps = prefix_snap_[pslot];
@@ -6344,6 +6356,12 @@ void NemoChonkEngine::run_linear_f32(const LinearWeight& lw, const __nv_bfloat16
 }
 
 void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts) {
+    if (save_ckpts && opts_.use_gdp_v8 && seq_slot >= 0 && seq_slot < kMaxMtpBatchSlots) {
+        const int cap = gdp_rollback_capacity(seq_slot);
+        if (T > cap) {
+            throw std::runtime_error("GDP v8 delta cache overflow: T exceeds slot rollback capacity");
+        }
+    }
     const auto& w = gdp_w_[layer_slot];
     auto& st = gdp_slots_[seq_slot][layer_slot];
     const bool use_fp16_s = opts_.use_gdp_v8 && opts_.gdp_state_fp16 && (gdp_fp16_live_[seq_slot].s_fp16 != nullptr);
@@ -6840,6 +6858,46 @@ void NemoChonkEngine::run_gdp_batch(
     }
 }
 
+void NemoChonkEngine::launch_dsa_indexer_tile(
+    const DsaLayerState& st, int q_row_off, int pos_start, int T,
+    const int32_t* pt_gpu, int out_row_off, cudaStream_t s) {
+    const int topk = cfg_.dsa.topk;
+    const int bm_stride = (opts_.max_seq_len + 4095) >> 12;
+    const int cur_end = pos_start + T;
+    const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
+    const uint8_t* q_fp8 = d_idx_q_fp8_ + static_cast<size_t>(q_row_off) * 512;
+    const float* w_tilde = d_idx_w_tilde_ + static_cast<size_t>(q_row_off) * 4;
+    int32_t* topk_out = d_idx_topk_ + static_cast<size_t>(out_row_off) * topk;
+    int32_t* topk_len = d_idx_topk_len_ + out_row_off;
+
+    if (cur_end <= topk) {
+        launch_dsa_indexer_select_topk(
+            d_idx_scores_, topk_out, topk_len, pos_start, score_stride, topk, T, s);
+        return;
+    }
+
+    if (T >= 16 && g_stream_idx) {
+        launch_indexer_streaming_select(
+            q_fp8, w_tilde, st.idx_k_fp8, st.idx_k_scale,
+            d_idx_scores_, score_stride, pos_start, T, topk,
+            pt_gpu,
+            IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_,
+                             d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_},
+            topk_out, topk_len, 0, s);
+        return;
+    }
+
+    launch_dsa_fill_float(d_idx_blockmax_, T * bm_stride, -3.402823466e+38f, s);
+    dim3 sgrid((cur_end + 63) / 64, (T + 63) / 64);
+    dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
+        q_fp8, w_tilde, st.idx_k_fp8, st.idx_k_scale,
+        d_idx_scores_, pos_start, score_stride, T,
+        pt_gpu, d_idx_blockmax_, bm_stride);
+    launch_dsa_indexer_select_topk(
+        d_idx_scores_, topk_out, topk_len, pos_start, score_stride, topk, T, s,
+        g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
+}
+
 void NemoChonkEngine::run_dsa(
     const DsaLayerWeights& w, DsaLayerState& st,
     const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, int kv_pos, int seq_slot, const int32_t* d_kv_pos_ptr, bool is_mtp) {
@@ -6990,47 +7048,10 @@ void NemoChonkEngine::run_dsa(
                 }
             }
             if (T_sparse > 0) {
-                const int sp_pos_0 = kv_pos + T_dense;
-                if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr &&
-                    (sp_pos_0 + T_sparse) > 16384 && T_sparse >= 64) {
-                    // Wave 5C: Block-Level DoSA++ Exact Top-2048 Prefill Pruning (0.0000 KL!)
-                    const int n_qblk = (T_sparse + kDosaPrefillBlockQ - 1) / kDosaPrefillBlockQ;
-                    ensure_dosa_pf_scratch(n_qblk);
-                    launch_dosa_prefill_block_prune_v10(
-                        d_idx_q_fp8_ + static_cast<size_t>(T_dense) * 512,
-                        d_idx_w_tilde_ + static_cast<size_t>(T_dense) * 4,
-                        st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
-                        d_dosa_pf_blk_ub_, d_dosa_pf_blk_ord_, d_dosa_pf_blk_seed_,
-                        d_dosa_pf_blk_tau_, d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                        sp_pos_0, max_pages_per_seq_, cfg_.dsa.topk, T_sparse,
-                        nullptr, nullptr, stream_);
-                    launch_dosa_prefill_block_exact_topk2048_v10(
-                        d_idx_q_fp8_ + static_cast<size_t>(T_dense) * 512,
-                        d_idx_w_tilde_ + static_cast<size_t>(T_dense) * 4,
-                        st.idx_k_fp8, st.idx_k_scale,
-                        d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                        d_idx_topk_ + static_cast<size_t>(T_dense) * cfg_.dsa.topk,
-                        d_idx_topk_len_ + T_dense,
-                        sp_pos_0, max_pages_per_seq_, cfg_.dsa.topk, T_sparse,
-                        nullptr, stream_);
-                } else {
-                    for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
-                        const int bt = std::min(kIdxScoreTile, T_sparse - t0);
-                        const int sp_pos = kv_pos + T_dense + t0;
-                        const int max_pos_end = sp_pos + bt;
-                        const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                        dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-                        dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
-                            d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
-                            d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
-                            st.idx_k_fp8, st.idx_k_scale,
-                            d_idx_scores_,
-                            sp_pos, score_stride, bt);
-                        launch_dsa_indexer_select_topk(
-                            d_idx_scores_,
-                            d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
-                            d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, stream_);
-                    }
+                for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
+                    const int bt = std::min(kIdxScoreTile, T_sparse - t0);
+                    const int sp_pos = kv_pos + T_dense + t0;
+                    launch_dsa_indexer_tile(st, T_dense + t0, sp_pos, bt, nullptr, T_dense + t0, stream_);
                 }
                 if (st.fp8_kv) {
                     launch_dsa_sparse_mqa_union_g2_prefill(
@@ -7098,50 +7119,11 @@ void NemoChonkEngine::run_dsa(
                     d_idx_topk_, d_idx_topk_len_,
                     kv_pos, max_pages_per_seq_, dosa_max_cands_stride_,
                     cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
-            } else if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr &&
-                       max_pos_end_all > 16384 && T >= 64) {
-                // Wave 5C: Block-Level DoSA++ Exact Top-2048 Prefill Pruning (paged, 0.0000 KL!)
-                const int n_qblk = (T + kDosaPrefillBlockQ - 1) / kDosaPrefillBlockQ;
-                ensure_dosa_pf_scratch(n_qblk);
-                launch_dosa_prefill_block_prune_v10(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
-                    d_dosa_pf_blk_ub_, d_dosa_pf_blk_ord_, d_dosa_pf_blk_seed_,
-                    d_dosa_pf_blk_tau_, d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                    kv_pos, max_pages_per_seq_, cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
-                launch_dosa_prefill_block_exact_topk2048_v10(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
-                    d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                    d_idx_topk_, d_idx_topk_len_,
-                    kv_pos, max_pages_per_seq_, cfg_.dsa.topk, T, pt_gpu, stream_);
             } else {
                 for (int t0 = 0; t0 < T; t0 += kIdxScoreTile) {
                     const int bt = std::min(kIdxScoreTile, T - t0);
-                    const int cur_pos = kv_pos + t0;
-                    const int cur_end = cur_pos + bt;
-                    const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
-                    if (max_pos_end_all > cfg_.dsa.topk) {
-                        if (bt >= 16) {
-                            // TC indexer works on paged KV too: resolve pages while staging the K tile.
-                            dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
-                            dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
-                                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                                st.idx_k_fp8, st.idx_k_scale,
-                                d_idx_scores_, cur_pos, score_stride, bt,
-                                identity_paged ? nullptr : pt_gpu);
-                        } else {
-                            dim3 sgrid((cur_end + 127) / 128, bt);
-                            dsa_indexer_score_kernel<<<sgrid, 128, 0, stream_>>>(
-                                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                                st.idx_k_fp8, st.idx_k_scale,
-                                d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
-                        }
-                    }
-                    dsa_indexer_select_topk_kernel<<<bt, 256, 0, stream_>>>(
-                        d_idx_scores_,
-                        d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
-                        d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt);
+                    launch_dsa_indexer_tile(st, t0, kv_pos + t0, bt,
+                                            identity_paged ? nullptr : pt_gpu, t0, stream_);
                 }
             }
         }
@@ -7243,18 +7225,7 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
             for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
                 const int bt = std::min(kIdxScoreTile, T_sparse - t0);
                 const int sp_pos = kv_pos + T_dense + t0;
-                const int max_pos_end = sp_pos + bt;
-                const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-                dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, s>>>(
-                    d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
-                    d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
-                    st.idx_k_fp8, st.idx_k_scale,
-                    d_idx_scores_, sp_pos, score_stride, bt);
-                launch_dsa_indexer_select_topk(
-                    d_idx_scores_,
-                    d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
-                    d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, s);
+                launch_dsa_indexer_tile(st, T_dense + t0, sp_pos, bt, nullptr, T_dense + t0, s);
             }
             if (st.fp8_kv) {
                 launch_dsa_sparse_mqa_union_g2_prefill(
@@ -7272,33 +7243,9 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         }
         return;
     }
-    const int max_pos_end_all = kv_pos + T;
     for (int t0 = 0; t0 < T; t0 += kIdxScoreTile) {
         const int bt = std::min(kIdxScoreTile, T - t0);
-        const int cur_pos = kv_pos + t0;
-        const int cur_end = cur_pos + bt;
-        const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
-        if (max_pos_end_all > cfg_.dsa.topk) {
-            if (bt >= 16) {
-                dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
-                dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, s>>>(
-                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                    st.idx_k_fp8, st.idx_k_scale,
-                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
-            } else {
-                dim3 sgrid((cur_end + 127) / 128, bt);
-                dsa_indexer_score_kernel<<<sgrid, 128, 0, s>>>(
-                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                    st.idx_k_fp8, st.idx_k_scale,
-                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
-            }
-        }
-        launch_dsa_indexer_select_topk(
-            d_idx_scores_,
-            d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
-            d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, s);
+        launch_dsa_indexer_tile(st, t0, kv_pos + t0, bt, pt_gpu, t0, s);
     }
     if (st.fp8_kv) {
         launch_dsa_sparse_mqa_union_g2_prefill(
@@ -9643,9 +9590,9 @@ void NemoChonkEngine::prefill_slot(
     std::vector<int> snap_cuts;
     size_t snap_cut_i = 0;
     if (auto_snap) {
-        int snapshot_budget = 65536;
+        int snapshot_budget = opts_.max_seq_len;
         if (total_kv_pages_ > 0) {
-            snapshot_budget = std::min(snapshot_budget, (total_kv_pages_ / 8) * kKvPageSize);
+            snapshot_budget = std::min(snapshot_budget, (total_kv_pages_ / 4) * kKvPageSize);
         }
         snap_cuts = plan_snapshot_cuts(0, T, 0, eff_chunk);
         snap_cuts.erase(
@@ -9673,7 +9620,7 @@ void NemoChonkEngine::prefill_slot(
         snap_cuts.size() == 1u && snap_cuts[0] >= 64 && (snap_cuts[0] & 63) == 0 && snap_cuts[0] < T) {
         const int cand_tok = snap_cuts[0];
         const int need_pages = (cand_tok + kKvPageSize - 1) / kKvPageSize;
-        if (total_kv_pages_ <= 0 || need_pages <= total_kv_pages_ / 8) {
+        if (total_kv_pages_ <= 0 || need_pages <= total_kv_pages_ / 4) {
             std::vector<int32_t> probe_toks(tokens, tokens + cand_tok);
             int pslot = pick_prefix_slot_for_insert(probe_toks);
             if (pslot >= 0) {

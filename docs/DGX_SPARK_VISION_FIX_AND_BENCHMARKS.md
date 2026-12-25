@@ -266,3 +266,30 @@ Ported and fixed on top of upstream `andginja/spark.cu` `v10.0.2` (`dd84c5de4e`,
 | `MemAvailable` (bench) | **`47.4–47.8 GiB`** | `25.0–25.6 GiB` | `25.1–25.6 GiB` | Safe |
 
 Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v10-DGX-Spark`](https://huggingface.co/momokokong/NemoChonk-Nano-95B-Heretic-spark-cu-v10-DGX-Spark).
+
+---
+
+<a name="v10-1-pr11-dsa-indexer"></a>
+## 繁體中文／English：`spark.cu v10.1`（`fa5e35d`）升級 — PR `#11` 長上下文 DSA Indexer 與 `#9`/`#10` 修復（Run 10）
+
+基於上游 [`andginja/spark.cu`](https://github.com/andginja/spark.cu) **`v10.1`（`fa5e35d`）**（含 PR `#11` 認證版單次讀取 fused top-2048 DSA indexer + `64`-token TC tiles + `tool_choice: required`/named 強制導引、`#9` GDP delta cache 防護、`#10` 多 token 思考預算上限與 `test_suffix_automaton` 斷言修復），無衝突移植全部 4 項自訂補丁（[`patches/spark_cu_v10_1_visfix_cjk_tier1_multiimg.patch`](../patches/spark_cu_v10_1_visfix_cjk_tier1_multiimg.patch)）。
+
+- **Binary**: `spark-cu-v10.1-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `15M`, SHA-256 `0e5dc42f06fe35b18547402e2353940dff19ea51e51521662da4b7687edc39a8`)
+- **Tests**: `test_suffix_automaton` PASS, `test_scheduler` (incl. `#10` & `#3`) ALL PASS, `test_spec_tree` 4/4 BIT-EXACT PASS, `test_topk_equiv` (up to `1M` seq_len) ALL PASS, `bench_indexer` (`280K`, 256 rows): `select fast` `2.894 ms` vs `radix 3-pass` `4.499 ms` (**1.55×**).
+- **Advisory**: Keep default `inp=0` — **DO NOT enable `--w1-bitplane-inplace`**.
+
+| Benchmark (1× DGX Spark `GB10`, `v10-crown`) | `v10.0.2` (Run 9 / extra) | **`v10.1` (Run 10)** | Delta |
+|---|---:|---:|---:|
+| **11K Cold / Warm Prefill** | `1,745.1` (`6,340 tok/s`) / `76.8 ms` | `2,290.7` (`4,803 tok/s`) / **`73.0 ms`** | Warm `-4.9%` |
+| **44K Cold / Warm Prefill** | `8,220.7` (`5,298 tok/s`) / `73.7 ms` | **`6,978.3` (`6,256 tok/s`) / `73.2 ms`** | **`+18.1%`** |
+| **87K Cold Prefill** | `21,625.4 ms` (`4,023 tok/s`) | **`14,005.8 ms` (`6,227 tok/s`)** | **`+54.8%` (`-7.62s`)** |
+| **Tech2Wild C1 Median / Agg** | `135.74` / `119.64 tok/s` | **`138.28` / `121.77 tok/s`** | **`+1.9%`** |
+| `conc_4_zh` (4-stream agg) | `139.33 agg` | **`144.82 agg`** | **`+3.9%`** |
+| `zh_prose_low_t0` / `high_t0` | **`95.73`** / `88.48` | `92.97` / **`89.71`** | `-2.9%` / `+1.4%` |
+| `openclaw_zh_emoji_t1` / `zh_code_t1` | **`89.11`** / **`96.19`** | `87.09` / `91.22` | `-2.3%` / `-5.2%` |
+| `en_code_t0` / `ja_fallback_t0` | **`114.73`** / **`72.12`** | `109.16` / `71.88` | `-4.9%` / `-0.3%` |
+| **Post-vision Decode** | `95.46 tok/s` | **`96.01 tok/s`** | `+0.6%` |
+| **Vision OCR (`oc_vision_ocr`)** | 4/4 PASS (`2.10s`) | 3/4 strict (`oc 2.79s`, 0 misses; `vision_single` omitted UI `Menu`/`Message`) | Text exact |
+| **PR `#6` Image Prefix Cache** | `401/500` (`205.4 ms`) | `401/501` (`211.8 ms`) | Parity |
+| **`tool_choice`: `auto` / `required` / `named`** | PASS / **FAIL** / PASS | **PASS / PASS / PASS** | **Fixed (`PR #11`)** |
+| Uncensored / GPU Alloc | PASS / `75.41 GiB` | **PASS / `75.41 GiB`** | Parity |

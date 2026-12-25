@@ -571,7 +571,7 @@ static bool run_test_dsa_split() {
         CUDA_CHECK(cudaMemset(dTc,  0, static_cast<size_t>(T) * stride * sizeof(float)));
 
         dsa_indexer_score_kernel<<<dim3((max_s + 127) / 128, T), 128>>>(dQ, dW, dK, dKs, dRef, pos_start, stride, T);
-        dsa_indexer_score_tc_prefill_kernel<<<dim3((max_s + 63) / 64, (T + 15) / 16), 128>>>(dQ, dW, dK, dKs, dTc, pos_start, stride, T);
+        dsa_indexer_score_tc_prefill_kernel<16><<<dim3((max_s + 63) / 64, (T + 15) / 16), 128>>>(dQ, dW, dK, dKs, dTc, pos_start, stride, T);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         std::vector<float> hRef(static_cast<size_t>(T) * stride), hTc(static_cast<size_t>(T) * stride);
@@ -683,7 +683,7 @@ static bool run_test_dsa_split() {
         CUDA_CHECK(cudaMemcpy(dKs, hOne.data(), T * sizeof(float), cudaMemcpyHostToDevice));
 
         float ms_full = time_ms([&]() {
-            dsa_indexer_score_tc_prefill_kernel<<<dim3((T + 63) / 64, (T + 15) / 16), 128>>>(
+            dsa_indexer_score_tc_prefill_kernel<16><<<dim3((T + 63) / 64, (T + 15) / 16), 128>>>(
                 dIdxQ, dW, dIdxK, dKs, dScores, 0, STRIDE, T);
             dsa_indexer_select_topk_kernel<<<T, 256>>>(dScores, dTopk, dLens, 0, STRIDE, TOPK, T);
             dsa_sparse_mqa_tc16_prefill_kernel<true><<<T, 128>>>(
@@ -694,7 +694,7 @@ static bool run_test_dsa_split() {
         const int T_sparse = T - T_dense;
         float ms_split = time_ms([&]() {
             launch_dsa_dense_mqa_tc16_prefill<true>(dQ, dKvFp8, nullptr, nullptr, dO, 0, T_dense, 0);
-            dsa_indexer_score_tc_prefill_kernel<<<dim3((T + 63) / 64, (T_sparse + 15) / 16), 128>>>(
+            dsa_indexer_score_tc_prefill_kernel<16><<<dim3((T + 63) / 64, (T_sparse + 15) / 16), 128>>>(
                 dIdxQ + static_cast<size_t>(T_dense) * 512,
                 dW + static_cast<size_t>(T_dense) * 4,
                 dIdxK, dKs,

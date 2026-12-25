@@ -619,7 +619,7 @@ void bench_target4_dsa() {
         const int sp_pos = T_dense;
         const int score_stride = (sp_pos + kTile + 15) & ~15;
         dim3 sgrid((sp_pos + kTile + 63) / 64, (kTile + 15) / 16);
-        dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128>>>(
+        dsa_indexer_score_tc_prefill_kernel<16><<<sgrid, 128>>>(
             d_iq + static_cast<size_t>(T_dense) * 512, d_iw + static_cast<size_t>(T_dense) * 4,
             d_ik, d_iks, d_scores, sp_pos, score_stride, kTile);
         dsa_indexer_select_topk_kernel<<<kTile, 256>>>(d_scores, d_topk_ref, d_topk_len, sp_pos, score_stride, TOPK, kTile);
@@ -641,7 +641,7 @@ void bench_target4_dsa() {
         const int max_pos_end = sp_pos + bt;
         const int score_stride = (max_pos_end + 15) & ~15;
         dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-        dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128>>>(
+        dsa_indexer_score_tc_prefill_kernel<16><<<sgrid, 128>>>(
             d_iq + static_cast<size_t>(T_dense + t0) * 512,
             d_iw + static_cast<size_t>(T_dense + t0) * 4,
             d_ik, d_iks, d_scores, sp_pos, score_stride, bt);
@@ -695,7 +695,7 @@ void bench_target4_dsa() {
             const int max_pos_end = sp_pos + bt;
             const int score_stride = (max_pos_end + 15) & ~15;
             dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-            dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128>>>(
+            dsa_indexer_score_tc_prefill_kernel<16><<<sgrid, 128>>>(
                 d_iq + static_cast<size_t>(T_dense + t0) * 512,
                 d_iw + static_cast<size_t>(T_dense + t0) * 4,
                 d_ik, d_iks, d_scores, sp_pos, score_stride, bt);
@@ -709,7 +709,7 @@ void bench_target4_dsa() {
             const int max_pos_end = sp_pos + bt;
             const int score_stride = (max_pos_end + 15) & ~15;
             dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-            dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128>>>(
+            dsa_indexer_score_tc_prefill_kernel<16><<<sgrid, 128>>>(
                 d_iq + static_cast<size_t>(T_dense + t0) * 512,
                 d_iw + static_cast<size_t>(T_dense + t0) * 4,
                 d_ik, d_iks, d_scores, sp_pos, score_stride, bt);

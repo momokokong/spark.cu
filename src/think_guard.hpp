@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -289,6 +290,16 @@ public:
     int32_t think_tokens() const { return think_tokens_; }
     int32_t visible_tokens() const { return visible_tokens_; }
     int32_t thinking_budget() const { return cfg_.thinking_budget; }
+    // Maximum thinking tokens that may still be emitted before the hard budget close.
+    // INT32_MAX means no cap (not thinking / budget disabled).
+    int32_t remaining_think_tokens() const {
+        if (!in_thinking_) return std::numeric_limits<int32_t>::max();
+        if (cfg_.thinking_budget > 0) {
+            return std::max<int32_t>(0, cfg_.thinking_budget - think_tokens_);
+        }
+        if (cfg_.enforce_zero_budget) return 0;
+        return std::numeric_limits<int32_t>::max();
+    }
     bool think_rep_triggered() const { return think_rep_triggered_; }
     bool think_closed_by_guard() const { return think_closed_by_guard_; }
     bool visible_rep_triggered() const { return visible_rep_triggered_; }

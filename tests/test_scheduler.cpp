@@ -187,6 +187,51 @@ private:
     std::vector<int32_t> kv_pos_seen_;
 };
 
+// Mock backend that emits a multi-token speculative round every step and ignores
+// remaining_think_tokens (tests the scheduler's defensive budget clamp + forced [/THINK]).
+class MultiTokenThinkMockBackend : public IBatchBackend {
+public:
+    int32_t max_batch_size() const override { return 1; }
+
+    PrefillResult prefill_slot(int32_t slot_id,
+                               const std::vector<int32_t>& prompt_ids,
+                               const SamplingParams& sampling,
+                               const std::vector<ImageAttachment>&) override {
+        (void)slot_id; (void)prompt_ids; (void)sampling;
+        PrefillResult pr;
+        pr.first_token = 34; // [THINK]
+        pr.prompt_tokens = 4;
+        pr.ok = true;
+        return pr;
+    }
+
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        const SlotDescriptor& d = active_slots[0];
+        last_tokens_.push_back(d.last_token);
+        force_flags_.push_back(d.force_close_think);
+        remaining_seen_.push_back(d.remaining_think_tokens);
+        BatchStepOutput o;
+        o.slot_id = d.slot_id;
+        o.token_id = next_base_++;
+        o.num_extra_tokens = 10;
+        for (int i = 0; i < 10; ++i) o.extra_tokens[i] = next_base_++;
+        return {o};
+    }
+
+    void free_slot(int32_t) override {}
+    std::vector<int32_t> last_tokens() const { std::lock_guard<std::mutex> lk(mu_); return last_tokens_; }
+    std::vector<bool> force_flags() const { std::lock_guard<std::mutex> lk(mu_); return force_flags_; }
+    std::vector<int32_t> remaining_seen() const { std::lock_guard<std::mutex> lk(mu_); return remaining_seen_; }
+
+private:
+    mutable std::mutex mu_;
+    int32_t next_base_ = 5000;
+    std::vector<int32_t> last_tokens_;
+    std::vector<bool> force_flags_;
+    std::vector<int32_t> remaining_seen_;
+};
+
 static std::string raw_http_call(int port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
@@ -503,6 +548,77 @@ int main(int argc, char** argv) {
         CHECK(sst.total_rep_guard_stops >= 1);
         sched.stop();
         std::printf("[PASS] Scheduler Think-Guard integration (soft bias +2/+6/+14, forced [/THINK], visible_rep stop)\n");
+    }
+
+    // 4b. Issue #10 regression: a multi-token round must not cross the thinking budget.
+    //     With budget=5, the round emits primary + 10 extras; scheduler must stop at 5
+    //     thinking tokens, then force [/THINK] in its own step, then feed [/THINK] back.
+    {
+        MultiTokenThinkMockBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.enable_think_guard = true;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        ScheduledRequest req;
+        req.request_id = "tg-multitoken-budget";
+        req.prompt_ids = {1, 3, 1300, 4};
+        req.sampling.seed = 501;
+        req.sampling.max_tokens = 100;
+        req.sampling.thinking_budget = 5;
+
+        std::vector<int32_t> out;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [&](int32_t tok) {
+            out.push_back(tok);
+            if (tok == 35) return false; // stop right after forced [/THINK]
+            return true;
+        }, st);
+        sched.stop();
+
+        CHECK(st.think_guard_closed);
+        // [THINK] + 5 reasoning tokens + forced [/THINK], no leaked reasoning after it.
+        CHECK(out.size() == 7);
+        CHECK(out[0] == 34);
+        for (int i = 1; i <= 5; ++i) CHECK(out[i] == 4999 + i);
+        CHECK(out[6] == 35);
+        auto ff = backend.force_flags();
+        bool saw_force = false;
+        for (bool f : ff) saw_force = saw_force || f;
+        CHECK(saw_force);
+        // After [/THINK] is emitted, it is the next token fed to the backend.
+        auto lt = backend.last_tokens();
+        bool fed_think_end = false;
+        for (int32_t t : lt) if (t == 35) { fed_think_end = true; break; }
+        CHECK(fed_think_end);
+
+        // Tight budget=1: primary token itself reaches the budget; all extras must be
+        // discarded and the following round must be the forced [/THINK].
+        {
+            MultiTokenThinkMockBackend backend1;
+            ContinuousBatchScheduler sched1(backend1, cfg);
+            sched1.start();
+            ScheduledRequest req1;
+            req1.request_id = "tg-multitoken-budget-1";
+            req1.prompt_ids = {1, 3, 1300, 4};
+            req1.sampling.seed = 502;
+            req1.sampling.max_tokens = 100;
+            req1.sampling.thinking_budget = 1;
+            std::vector<int32_t> out1;
+            GenerationStats st1;
+            sched1.submit_and_stream(std::move(req1), [&](int32_t tok) {
+                out1.push_back(tok);
+                if (tok == 35) return false;
+                return true;
+            }, st1);
+            sched1.stop();
+            CHECK(out1.size() == 3);
+            CHECK(out1[0] == 34);
+            CHECK(out1[1] == 5000);
+            CHECK(out1[2] == 35);
+        }
+        std::printf("[PASS] Issue #10: multi-token round capped at thinking budget, [/THINK] in own round\n");
     }
 
     // 5. End-to-end HttpServer + ContinuousBatchScheduler: 4 concurrent HTTP/SSE clients batched at B=4!

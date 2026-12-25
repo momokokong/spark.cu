@@ -77,6 +77,15 @@ make -j
 
 > **Note:** On GB10 (`sm_121a`), `Makefile` compiles with `-gencode arch=compute_121a,code=sm_121a` to enable native Blackwell `W4A4` NVFP4/MXFP4 Tensor Core MMA instructions. For RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
 
+#### DSA Indexer Pipeline (default: certified streaming top-2048)
+
+The DSA indexer now uses the **certified streaming top-2048** pipeline by default: a pilot pass derives a per-query threshold, a compact pass fills a bounded candidate arena, and a certified compact select emits the exact top-k; rows outside the certified band are recomputed and repaired through the proven row selector. The score row is not materialised on the common path.
+
+- `SPARK_LEGACY_INDEXER=1` restores the legacy materialised score-row path.
+- `SPARK_SHORTLIST=1` opts the **legacy row path** into the block-bound shortlist selector (it is a no-op while streaming is the default).
+- The streaming, fast and compact selectors use 49-81 KiB of static shared memory (the default fast selector is ~61 KiB). With CUDA 13 this requires an architecture-specific `a` target (`sm_90a`, `sm_100a/103a/110a`, `sm_120a`, `sm_121a`); the project's supported builds are the Blackwell `sm_120a` (RTX 50 / RTX PRO) and `sm_121a` (DGX Spark GB10) targets.
+- Equivalence and pipeline fault-injection tests: `make test_topk_equiv`; stage microbenchmark: `make bench_indexer`.
+
 ### 2. Run
 
 #### Recommended Default — `v10-crown` (`137.6 C1`, `373.8 C32`, `0.010 KL`, `79.47%` 962-Cert, 0 Extra Quant Files)

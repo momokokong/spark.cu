@@ -2746,7 +2746,20 @@ inline void launch_gdp_chunk_wy_prefill_v2(
 //    4c. dsa_sparse_mqa_tc16_prefill_kernel:
 //        16-head-shared BF16 TC MQA for sparse rows 2048..T-1 (exact signature preserved!)
 // ============================================================================
-__global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
+__device__ __forceinline__ void atomic_maxf(float* addr, float val) {
+    int* iaddr = reinterpret_cast<int*>(addr);
+    int old = *iaddr, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(iaddr, assumed, __float_as_int(fmaxf(__int_as_float(assumed), val)));
+    } while (old != assumed);
+}
+
+// QTILE = query tokens per CTA (16, 32, 64 or 128). Each CTA stages each 64-key K tile
+// once for QTILE queries (halving staging traffic per doubling); the per-warp math is
+// identical, so all instantiations are bit-for-bit equal on the same (token, key) scores.
+template <int QTILE>
+__global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel(
     const uint8_t* __restrict__ q_fp8,         // [T, 4, 128]
     const float*   __restrict__ w_tilde,       // [T, 4]
     const uint8_t* __restrict__ k_cache_fp8,   // [max_seq, 128]
@@ -2755,11 +2768,13 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     int pos_start,
     int score_stride,
     int T,
-    const int32_t* __restrict__ page_table = nullptr) {
+    const int32_t* __restrict__ page_table = nullptr,
+    float* __restrict__ block_max = nullptr,   // [T, bm_stride] per-4096-key maxima (optional)
+    int bm_stride = 0) {
 
     const int s0 = blockIdx.x * 64;
-    const int t0 = blockIdx.y * 16;
-    const int last_t = min(T - 1, t0 + 15);
+    const int t0 = blockIdx.y * QTILE;
+    const int last_t = min(T - 1, t0 + QTILE - 1);
     if (t0 >= T || s0 > pos_start + last_t) return;
 
     const int tid = threadIdx.x; // 0..127 (4 warps)
@@ -2768,13 +2783,13 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     const int g = lane >> 2; // 0..7
     const int t = lane & 3;  // 0..3
 
-    // Direct FP8 E4M3 in SMEM with +16B pad -> 18.4 KiB total, ZERO bank conflicts, ZERO unpack!
-    __shared__ alignas(16) uint8_t sQ[64][144];
+    // Direct FP8 E4M3 in SMEM with +16B pad -> ZERO bank conflicts, ZERO unpack!
+    __shared__ alignas(16) uint8_t sQ[QTILE * 4][144];
     __shared__ alignas(16) uint8_t sK[64][144];
-    __shared__ float sW[16][4];
+    __shared__ float sW[QTILE][4];
     __shared__ float sKs[64];
 
-    for (int idx = tid; idx < 64 * 8; idx += 128) {
+    for (int idx = tid; idx < QTILE * 4 * 8; idx += blockDim.x) {
         int r = idx >> 3;
         int c = (idx & 7) << 4;
         int gt = t0 + (r >> 2);
@@ -2791,7 +2806,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             ? gs
             : static_cast<int>((page_table[gs >> 6] << 6) | (gs & 63));
     };
-    for (int idx = tid; idx < 64 * 8; idx += 128) {
+    for (int idx = tid; idx < 64 * 8; idx += blockDim.x) {
         int ls = idx >> 3;
         int c  = (idx & 7) << 4;
         int gs = s0 + ls;
@@ -2802,13 +2817,17 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
         *reinterpret_cast<uint4*>(&sK[ls][c]) = kv;
     }
 
-    if (tid < 64) {
-        int lt = tid >> 2, h = tid & 3;
-        sW[lt][h] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + h] : 0.0f;
-    } else {
-        int ls = tid - 64;
-        int gs = s0 + ls;
-        sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
+    // Staging: QTILE*4 weight rows + 64 scale rows; at QTILE=64 that is 320 items over
+    // 256 threads (some threads stage two), so the split must be index-driven.
+    for (int i = tid; i < QTILE * 4 + 64; i += blockDim.x) {
+        if (i < QTILE * 4) {
+            int lt = i >> 2, h = i & 3;
+            sW[lt][h] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + h] : 0.0f;
+        } else {
+            int ls = i - QTILE * 4;
+            int gs = s0 + ls;
+            sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
+        }
     }
     __syncthreads();
 
@@ -2820,6 +2839,8 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     const float w1 = sW[lt1][h];
     const int gt0 = t0 + lt0;
     const int gt1 = t0 + lt1;
+    constexpr float kScoreFloor = -3.402823466e+38f; // -FLT_MAX: identity for fmaxf on finite scores
+    float bm0 = kScoreFloor, bm1 = kScoreFloor; // per-lane maxima for the block bounds
 
     for (int n0 = 0; n0 < 64; n0 += 8) {
         if (s0 + n0 > pos_start + min(T - 1, t0 + warp_id * 4 + 3)) break;
@@ -2853,16 +2874,304 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             const bool in0 = (gs0 < score_stride);
             const bool in1 = (gs1 < score_stride);
             if (gt0 < T) {
-                if (in0 && gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
-                if (in1 && gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt0) {
+                    const float sv = v0 * sKs[c0];
+                    scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = sv;
+                    bm0 = fmaxf(bm0, sv);
+                }
+                if (in1 && gs1 <= pos_start + gt0) {
+                    const float sv = v1 * sKs[c1];
+                    scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = sv;
+                    bm0 = fmaxf(bm0, sv);
+                }
             }
             if (gt1 < T) {
-                if (in0 && gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
-                if (in1 && gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt1) {
+                    const float sv = v2 * sKs[c0];
+                    scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = sv;
+                    bm1 = fmaxf(bm1, sv);
+                }
+                if (in1 && gs1 <= pos_start + gt1) {
+                    const float sv = v3 * sKs[c1];
+                    scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = sv;
+                    bm1 = fmaxf(bm1, sv);
+                }
+            }
+        }
+    }
+
+    // Publish per-(row, 4096-key-block) maxima for the shortlist top-k selector. The bound
+    // must never underestimate the block's true maximum; -inf for untouched pairs is fine
+    // (their keys are beyond the row's causal extent and never selected).
+    if (block_max != nullptr) {
+        bm0 = fmaxf(bm0, __shfl_xor_sync(0xFFFFFFFFu, bm0, 1));
+        bm0 = fmaxf(bm0, __shfl_xor_sync(0xFFFFFFFFu, bm0, 2));
+        bm1 = fmaxf(bm1, __shfl_xor_sync(0xFFFFFFFFu, bm1, 1));
+        bm1 = fmaxf(bm1, __shfl_xor_sync(0xFFFFFFFFu, bm1, 2));
+        if (h == 0 && t == 0) {
+            if (gt0 < T) atomic_maxf(&block_max[static_cast<size_t>(gt0) * bm_stride + (s0 >> 12)], bm0);
+            if (gt1 < T) atomic_maxf(&block_max[static_cast<size_t>(gt1) * bm_stride + (s0 >> 12)], bm1);
+        }
+    }
+}
+
+// ============================================================================
+// 4a-2. Certified Streaming Top-2048: phase kernels (pilot + compact).
+//
+//   The score row [T, N] is never written in the common path. Instead:
+//     MODE 0 (PILOT):   score S uniformly-sampled keys (~N/160) per query and
+//                       record them; a tiny radix pass derives a per-query
+//                       threshold tau aiming at ~2x topk survivors.
+//     MODE 1 (COMPACT): score every key but append only candidates with
+//                       ordered-key >= tau to a bounded per-query arena.
+//
+//   Certification (in the select step): if the arena held every key >= tau and
+//   holds >= topk entries, the exact top-k is a subset of the arena (everything
+//   missed is below tau <= the stored k-th). Otherwise the row is recomputed in
+//   ROW mode and routed through the proven row-based selector -- exact repair.
+//
+//   The staging + MMA core is identical to dsa_indexer_score_tc_prefill_kernel
+//   (bitwise-tested); only key indexing and the epilogue differ.
+// ============================================================================
+template <int QTILE, int MODE> // MODE 0 = pilot, 1 = compact/row
+__global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_phase_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float*   __restrict__ w_tilde,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const float*   __restrict__ k_cache_scale,
+    int pos_start,
+    int T,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ pilot_out, int pilot_stride, int sample_step,
+    const uint32_t* __restrict__ tau_ord,
+    const unsigned char* __restrict__ row_mode,
+    uint64_t* __restrict__ cand, int cand_stride,
+    unsigned int* __restrict__ cand_cnt,
+    float* __restrict__ scores_out, int score_stride) {
+
+    const int s0 = blockIdx.x * 64;   // MODE 0: sample ordinals; MODE 1: key positions
+    const int t0 = blockIdx.y * QTILE;
+    const int last_t = min(T - 1, t0 + QTILE - 1);
+    if (t0 >= T) return;
+    if (MODE == 0 && s0 >= pilot_stride) return; // sample ordinals beyond S unused
+    if (MODE == 1 && s0 > pos_start + last_t) return;
+    if (MODE == 1) {
+        // Skip key-tiles with no repaired rows when in repair pass (row_mode is
+        // also the compact-pass mask; nullptr means "compact all rows").
+        if (row_mode != nullptr) {
+            bool any = false;
+            for (int lt = 0; lt < QTILE && !any; ++lt) {
+                const int r = t0 + lt;
+                if (r < T && row_mode[r]) any = true;
+            }
+            if (!any) return;
+        }
+    }
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    __shared__ alignas(16) uint8_t sQ[QTILE * 4][144];
+    __shared__ alignas(16) uint8_t sK[64][144];
+    __shared__ float sW[QTILE][4];
+    __shared__ float sKs[64];
+
+    for (int idx = tid; idx < QTILE * 4 * 8; idx += blockDim.x) {
+        int r = idx >> 3;
+        int c = (idx & 7) << 4;
+        int gt = t0 + (r >> 2);
+        uint4 qv = (gt < T)
+            ? ld_nc_u4(reinterpret_cast<const uint4*>(q_fp8 + (static_cast<size_t>(gt) * 4 + (r & 3)) * 128 + c))
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sQ[r][c]) = qv;
+    }
+
+    const int max_s = pos_start + last_t + 1;
+    auto phys_of = [&](int gs) -> int {
+        return (page_table == nullptr)
+            ? gs
+            : static_cast<int>((page_table[gs >> 6] << 6) | (gs & 63));
+    };
+    // Sampled key for column ls of this tile (MODE 0); plain key otherwise.
+    auto key_at = [&](int ls) -> int {
+        return (MODE == 0) ? ((s0 + ls) * sample_step) : (s0 + ls);
+    };
+    for (int idx = tid; idx < 64 * 8; idx += blockDim.x) {
+        int ls = idx >> 3;
+        int c  = (idx & 7) << 4;
+        int gs = key_at(ls);
+        const bool ok = (MODE == 0) ? (gs <= pos_start + last_t) : (gs < max_s);
+        int ps = ok ? phys_of(gs) : 0;
+        uint4 kv = ok
+            ? ld_nc_u4(reinterpret_cast<const uint4*>(k_cache_fp8 + static_cast<size_t>(ps) * 128 + c))
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sK[ls][c]) = kv;
+    }
+    for (int i = tid; i < QTILE * 4 + 64; i += blockDim.x) {
+        if (i < QTILE * 4) {
+            int lt = i >> 2, hh = i & 3;
+            sW[lt][hh] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + hh] : 0.0f;
+        } else {
+            int ls = i - QTILE * 4;
+            int gs = key_at(ls);
+            const bool ok = (MODE == 0) ? (gs <= pos_start + last_t) : (gs < max_s);
+            sKs[ls] = ok ? k_cache_scale[phys_of(gs)] : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const int q_base = warp_id * 16;
+    const int lt0 = warp_id * 4 + (g >> 2);
+    const int lt1 = lt0 + 2;
+    const int h   = g & 3;
+    const float w0 = sW[lt0][h];
+    const float w1 = sW[lt1][h];
+    const int gt0 = t0 + lt0;
+    const int gt1 = t0 + lt1;
+
+    for (int n0 = 0; n0 < 64; n0 += 8) {
+        if (MODE == 1 && s0 + n0 > pos_start + min(T - 1, t0 + warp_id * 4 + 3)) break;
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+#pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 32) {
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sQ[q_base + g    ][k0 + 4 * t]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sQ[q_base + g + 8][k0 + 4 * t]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sQ[q_base + g    ][k0 + 16 + 4 * t]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sQ[q_base + g + 8][k0 + 16 + 4 * t]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[n0 + g][k0 + 4 * t]);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[n0 + g][k0 + 16 + 4 * t]);
+            sm121_mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+        }
+        float v0 = w0 * fmaxf(0.0f, d0);
+        float v1 = w0 * fmaxf(0.0f, d1);
+        float v2 = w1 * fmaxf(0.0f, d2);
+        float v3 = w1 * fmaxf(0.0f, d3);
+        v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 4); v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, 8);
+        v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 4); v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, 8);
+        v2 += __shfl_xor_sync(0xFFFFFFFFu, v2, 4); v2 += __shfl_xor_sync(0xFFFFFFFFu, v2, 8);
+        v3 += __shfl_xor_sync(0xFFFFFFFFu, v3, 4); v3 += __shfl_xor_sync(0xFFFFFFFFu, v3, 8);
+
+        if (h == 0) {
+            const int c0 = n0 + 2 * t;
+            const int c1 = c0 + 1;
+            const int k0 = key_at(c0);
+            const int k1 = key_at(c1);
+            if (MODE == 0) {
+                // Pilot scores: keep only causally valid samples (the rest = -inf sentinel).
+                const bool m0_ok = (s0 + c0) < pilot_stride;
+                const bool m1_ok = (s0 + c1) < pilot_stride;
+                if (gt0 < T) {
+                    if (m0_ok) pilot_out[static_cast<size_t>(gt0) * pilot_stride + s0 + c0] =
+                        (k0 <= pos_start + gt0) ? v0 * sKs[c0] : -3.402823466e+38f;
+                    if (m1_ok) pilot_out[static_cast<size_t>(gt0) * pilot_stride + s0 + c1] =
+                        (k1 <= pos_start + gt0) ? v1 * sKs[c1] : -3.402823466e+38f;
+                }
+                if (gt1 < T) {
+                    if (m0_ok) pilot_out[static_cast<size_t>(gt1) * pilot_stride + s0 + c0] =
+                        (k0 <= pos_start + gt1) ? v2 * sKs[c0] : -3.402823466e+38f;
+                    if (m1_ok) pilot_out[static_cast<size_t>(gt1) * pilot_stride + s0 + c1] =
+                        (k1 <= pos_start + gt1) ? v3 * sKs[c1] : -3.402823466e+38f;
+                }
+            } else {
+                auto emit = [&](int ridx, float sv, int kk) {
+                    if (ridx >= T) return;
+                    if (kk > pos_start + ridx) return;
+                    if (row_mode != nullptr) {
+                        // Repair mode: materialize only flagged rows for the row-based
+                        // selector; unflagged rows in a mixed CTA must not touch the arena.
+                        if (row_mode[ridx] && kk < score_stride)
+                            scores_out[static_cast<size_t>(ridx) * score_stride + kk] = sv;
+                        return;
+                    }
+                    const uint32_t key = float_to_ordered_u32(sv);
+                    if (key < tau_ord[ridx]) return;
+                    const unsigned int slot = atomicAdd(&cand_cnt[ridx], 1u);
+                    if (slot < static_cast<unsigned int>(cand_stride))
+                        cand[static_cast<size_t>(ridx) * cand_stride + slot] = tp_pack(key, static_cast<uint32_t>(kk));
+                };
+                emit(gt0, v0 * sKs[c0], k0);
+                emit(gt0, v1 * sKs[c1], k1);
+                emit(gt1, v2 * sKs[c0], k0);
+                emit(gt1, v3 * sKs[c1], k1);
             }
         }
     }
 }
+
+// ============================================================================
+// Certified Streaming Top-2048 pipeline (no score-row materialization):
+//   pilot -> tau -> compact scoring -> certified compact select -> exact repair.
+//   All stages are GPU-only (no host sync); the repair pass touches only the
+//   rows whose certification failed and falls back to the proven row selector.
+//   force_mode: 0 = normal, 1 = FLT_MAX tau (underflow), 2 = zero tau (overflow).
+// ============================================================================
+struct IdxStreamSelBufs {
+    float* pilot;          // [rows, pilot_stride]
+    int pilot_stride;
+    uint32_t* tau_ord;     // [rows]
+    unsigned char* repair; // [rows]
+    uint64_t* cand;        // [rows, cand_stride]
+    int cand_stride;
+    unsigned int* cand_cnt;// [rows]
+};
+
+inline void launch_indexer_streaming_select(
+    const uint8_t* q_fp8, const float* w_tilde,
+    const uint8_t* k_cache, const float* k_scale,
+    float* scores_out, int score_stride,
+    int pos_start, int T, int topk,
+    const int32_t* pt_gpu,
+    IdxStreamSelBufs b,
+    int32_t* topk_out, int32_t* topk_len,
+    int force_mode, cudaStream_t stream) {
+
+    const int cur_end = pos_start + T;
+    int S = ((cur_end / 160) + 63) & ~63;
+    if (S < 256) S = 256;
+    if (S > b.pilot_stride) S = b.pilot_stride;
+    const int step = (cur_end + S - 1) / S; // >= 1; sample m -> key m*step
+
+    cudaMemsetAsync(b.cand_cnt, 0, (size_t)T * sizeof(unsigned int), stream);
+    cudaMemsetAsync(b.repair, 0, (size_t)T, stream);
+
+    dim3 g_samp((S + 63) / 64, (T + 63) / 64);
+    dsa_indexer_score_tc_phase_kernel<64, 0><<<g_samp, 512, 0, stream>>>(
+        q_fp8, w_tilde, k_cache, k_scale, pos_start, T, pt_gpu,
+        b.pilot, b.pilot_stride, step, nullptr, nullptr, nullptr, 0, nullptr, nullptr, 0);
+
+    dsa_indexer_pilot_thresh_kernel<<<T, 256, 0, stream>>>(
+        b.pilot, b.pilot_stride, S, step, pos_start, topk, b.cand_stride, force_mode, b.tau_ord);
+
+    dim3 g_keys((cur_end + 63) / 64, (T + 63) / 64);
+    dsa_indexer_score_tc_phase_kernel<64, 1><<<g_keys, 512, 0, stream>>>(
+        q_fp8, w_tilde, k_cache, k_scale, pos_start, T, pt_gpu,
+        nullptr, 0, 1, b.tau_ord, nullptr, b.cand, b.cand_stride, b.cand_cnt,
+        scores_out, score_stride);
+
+    // The arena template follows the caller's scratch stride. Both variants hold at most
+    // 8192 candidate pairs in shared memory; larger strides are safe because the kernel
+    // certifies against min(template_cap, cand_stride) and only copies certified entries.
+    if (b.cand_stride <= 4096)
+        dsa_indexer_select_compact_kernel<4096><<<T, 256, 0, stream>>>(
+            b.cand, b.cand_cnt, b.cand_stride, pos_start, topk, T, topk_out, topk_len, b.repair);
+    else
+        dsa_indexer_select_compact_kernel<8192><<<T, 256, 0, stream>>>(
+            b.cand, b.cand_cnt, b.cand_stride, pos_start, topk, T, topk_out, topk_len, b.repair);
+
+    // Exact repair: recompute the flagged rows into the score row, then run the
+    // proven single-read row selector on those rows only.
+    dsa_indexer_score_tc_phase_kernel<64, 1><<<g_keys, 512, 0, stream>>>(
+        q_fp8, w_tilde, k_cache, k_scale, pos_start, T, pt_gpu,
+        nullptr, 0, 1, b.tau_ord, b.repair, b.cand, b.cand_stride, b.cand_cnt,
+        scores_out, score_stride);
+
+    dsa_indexer_select_topk_fast_kernel<<<T, 256, 0, stream>>>(
+        scores_out, topk_out, topk_len, pos_start, score_stride, topk, T, b.repair);
+}
+
 
 // 4b. NEW First-2048 Dense Causal Flash-MQA (`BQ=4` tokens x 16 heads = 64 Q-rows, 512 threads!)
 //     - 4x KV bandwidth & FP8-dequant reuse across 4 adjacent query tokens!

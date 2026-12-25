@@ -140,15 +140,26 @@ def test_context_overflow_400(base, model):
     msg1 = json.dumps(body1).lower()
     ok1 = (st1 == 400 and ("context" in msg1 or "exceed" in msg1 or "maximum" in msg1))
 
+    # Query the server's configured context length so this test works for any
+    # --max-seq (65K default, 512K/1M long-context runs, etc.).
+    max_model_len = 65536
+    stm, meta = http_json(f"{base}/v1/models")
+    if stm == 200 and isinstance(meta, dict) and meta.get("data"):
+        try:
+            max_model_len = int(meta["data"][0].get("max_model_len", max_model_len))
+        except (TypeError, ValueError):
+            pass
+
     # Anthropic /v1/messages (prompt > max_model_len -> HTTP 400 "prompt is too long")
+    reps = max(70000, max_model_len + 2048)
     st2, body2 = http_json(f"{base}/v1/messages", {
         "model": model,
-        "messages": [{"role": "user", "content": "word " * 70000}],
+        "messages": [{"role": "user", "content": "word " * reps}],
         "max_tokens": 16,
     })
     msg2 = json.dumps(body2).lower()
     ok2 = (st2 == 400 and ("too long" in msg2 or "context" in msg2 or "maximum" in msg2))
-    return (ok1 and ok2), f"openai=({st1}, {msg1[:85]}), anthropic=({st2}, {msg2[:85]})"
+    return (ok1 and ok2), f"max_model_len={max_model_len}, openai=({st1}, {msg1[:85]}), anthropic=({st2}, {msg2[:85]})"
 
 
 def test_tool_calls_streaming(base, model):

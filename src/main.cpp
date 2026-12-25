@@ -33,6 +33,17 @@
 
 static std::atomic<bool> g_stop_requested{false};
 
+// Cap a decode round to both max_tokens and the remaining Think-Guard budget so a
+// multi-token/speculative round can never cross the hard thinking budget. If it
+// would, the next round starts with the forced [/THINK] token in its own step.
+static inline int effective_max_emit_tokens(const chonk::SlotDescriptor& sd) {
+    int rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+    if (sd.remaining_think_tokens >= 0) {
+        rem = std::min(rem, std::max(1, sd.remaining_think_tokens));
+    }
+    return rem;
+}
+
 static void signal_handler(int) {
     // Strictly async-signal-safe: only set atomic flag; main thread calls server.stop() cleanly!
     g_stop_requested.store(true, std::memory_order_relaxed);
@@ -1593,7 +1604,7 @@ public:
         if (B == 1 && eng_.options().enable_prompt_lookup) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             const bool is_greedy = (sd.sampling.temperature <= 0.0f);
             const int slot_k_cap = std::max(0, eng_.gdp_rollback_capacity(sd.slot_id) - 1);
@@ -1702,7 +1713,7 @@ public:
         if (B == 1 && eng_.dflash_v10_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
@@ -1755,7 +1766,7 @@ public:
         if (B == 1 && eng_.peagle3_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             if (sd.slot_id < 4 && ss.peagle3_ctx_len > 0 && !sd.force_close_think &&
                 sd.sampling.temperature <= 0.0f && sd.think_end_logit_bias <= 0.0f &&
@@ -1807,7 +1818,7 @@ public:
         if (B == 1 && eng_.dflash_loaded()) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             const int df_B = std::min({eng_.dflash_block_size(), max_rem, kv_avail + 1});
             if (!sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
@@ -1903,7 +1914,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + tree_n < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + mtp_extra < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int32_t verify_toks[6] = {};
                 int32_t target_toks[6] = {};
                 if (tree_n == 5) {
@@ -2015,7 +2026,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int32_t verify_toks[5] = {};
                 int32_t emitted[4] = {};
                 int32_t commit_idx[3] = {0, -1, -1};
@@ -2079,7 +2090,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int32_t verify_toks[5] = {};
                 int32_t emitted[5] = {};
                 bool alt_won = false;
@@ -2136,7 +2147,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 7 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 5 < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int dyn_mode = 0;
                 int m_ver = 5;
                 int32_t verify_toks[7] = {};
@@ -2228,7 +2239,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 3 < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int used_tree = 0;
                 int32_t verify_toks[5] = {};
                 int32_t target_toks[5] = {};
@@ -2319,7 +2330,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 2 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 const int cfg_max = (eng_.options().max_mtp_depth >= 2) ? eng_.options().max_mtp_depth : 5;
                 const int max_k = std::max(1, std::min({cfg_max, kMaxV - 1, std::max(1, max_rem - 1)}));
                 int k_drafted = 0;
@@ -2382,7 +2393,7 @@ public:
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + eff_k + 1 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + eff_k < eng_.options().max_seq_len) {
-                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                const int max_rem = effective_max_emit_tokens(sd);
                 int32_t verify_toks[kMaxV] = {};
                 int32_t emitted[kMaxV] = {};
                 int n_acc = 0;
@@ -2632,7 +2643,7 @@ public:
             }
 
             // Clamp emitted count to remaining max_tokens and stop on EOS so GDP rollback matches scheduler 100%!
-            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int max_rem = effective_max_emit_tokens(sd);
             int n_emit = std::min(n_acc + 1, max_rem);
             for (int i = 0; i < n_emit; ++i) {
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }

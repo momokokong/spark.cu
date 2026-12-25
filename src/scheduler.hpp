@@ -33,6 +33,9 @@ struct SlotDescriptor {
     int32_t think_end_token_id = 35;       // [/THINK]
     float think_end_logit_bias = 0.0f;     // >0 => add logit bias to think_end_token_id before sampling
     bool force_close_think = false;        // true => force emit think_end_token_id on this step
+    // Remaining thinking tokens before the hard budget; >=0 caps multi-token rounds before commit
+    // so the forced [/THINK] always starts and is fed in its own round. -1 = uncapped.
+    int32_t remaining_think_tokens = -1;
 };
 
 struct PrefillResult {

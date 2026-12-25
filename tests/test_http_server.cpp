@@ -226,8 +226,8 @@ int main(int argc, char** argv) {
     {
         auto r_prom = raw_http_call(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(r_prom.find("200 OK") != std::string::npos);
-        CHECK(r_prom.find("chonk_requests_total 4") != std::string::npos);
-        CHECK(r_prom.find("chonk_mtp_acceptance_rate 0.75") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_requests_total 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_mtp_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
 

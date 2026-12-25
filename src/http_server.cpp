@@ -30,6 +30,25 @@ int64_t now_steady_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// OpenAI `tool_choice: "required"` / Anthropic `"any"` or a named function
+// cannot be expressed by the Mistral v15 chat template alone; steer the final
+// turn without altering the cached system/tools prefix.
+void apply_forced_tool_choice_directive(std::vector<ChatMessage>& messages,
+                                        bool required, const std::string& name) {
+    if (!required && name.empty()) return;
+    std::string directive = !name.empty()
+        ? "You must respond by calling the " + name + " tool. Do not reply with plain text."
+        : "You must respond by calling one of the provided tools. Do not reply with plain text.";
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->role == "user" || it->role == "tool") {
+            if (!it->content.empty()) it->content += "\n\n";
+            it->content += directive;
+            return;
+        }
+    }
+    messages.push_back(ChatMessage{"user", directive, "", {}, ""});
+}
+
 // ---------------------------------------------------------------------------
 // JSON Serialization Helpers
 // ---------------------------------------------------------------------------
@@ -1009,14 +1028,28 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }
 
     // Tool choice (`auto`, `none`, `required`, or `{"type":"function","function":{"name":...}}`)
+    bool tool_choice_required = false;
+    bool tool_choice_named = false;
+    std::string tool_choice_name;
     if (const auto* tc = root.get("tool_choice")) {
         if (tc->is_string()) {
             req.format_opts.tool_choice = tc->s_val;
+            if (tc->s_val == "required" || tc->s_val == "any") {
+                tool_choice_required = true;
+            } else if (tc->s_val != "auto" && tc->s_val != "none" && !tc->s_val.empty()) {
+                tool_choice_named = true;
+                tool_choice_name = tc->s_val;
+            }
         } else if (tc->is_object()) {
             std::string ttype = tc->has("type") ? tc->at("type").as_string_or("") : "";
             if (ttype == "function" && tc->has("function") && tc->at("function").is_object()) {
                 const auto& fn = tc->at("function");
                 req.format_opts.tool_choice = fn.has("name") ? fn.at("name").as_string_or("auto") : "auto";
+                tool_choice_named = true;
+                tool_choice_name = req.format_opts.tool_choice;
+            } else if (ttype == "required" || ttype == "any") {
+                req.format_opts.tool_choice = ttype;
+                tool_choice_required = true;
             } else if (!ttype.empty()) {
                 req.format_opts.tool_choice = ttype;
             }
@@ -1026,7 +1059,29 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     // Tools & response_format json_schema
     if (req.format_opts.tool_choice != "none") {
         if (const auto* tools = root.get("tools"); tools && tools->is_array() && !tools->a_val.empty()) {
-            req.format_opts.tools_json = to_json_string(*tools);
+            if (tool_choice_named) {
+                json::Value filtered;
+                filtered.type = json::Type::Array;
+                for (const auto& tool : tools->a_val) {
+                    const auto* fn = tool.get("function");
+                    if (fn && fn->is_object() && fn->has("name") &&
+                        fn->at("name").as_string_or("") == tool_choice_name) {
+                        filtered.a_val.push_back(tool);
+                    }
+                }
+                if (filtered.a_val.empty()) {
+                    send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                                    "tool_choice names an unknown function: " + tool_choice_name);
+                    return;
+                }
+                req.format_opts.tools_json = to_json_string(filtered);
+            } else {
+                req.format_opts.tools_json = to_json_string(*tools);
+            }
+        } else if (tool_choice_named) {
+            send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                            "tool_choice names an unknown function: " + tool_choice_name);
+            return;
         }
     }
     if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
@@ -1077,6 +1132,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         }
         req.messages.push_back(std::move(cm));
     }
+
+    apply_forced_tool_choice_directive(req.messages, tool_choice_required,
+                                       tool_choice_named ? tool_choice_name : "");
 
     // Pre-tokenize prompt and validate context window BEFORE queuing generation!
     auto formatted = tokenizer_.format_chat_v15_multimodal(req.messages, req.format_opts);
@@ -1284,12 +1342,18 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     parse_reasoning_and_budget(root, /*is_anthropic=*/true, req);
 
     // Anthropic `tool_choice` ({type: "auto"|"none"|"any"|"tool", name?})
+    bool tool_choice_required = false;
+    bool tool_choice_named = false;
+    std::string tool_choice_name;
     if (const auto* tc = root.get("tool_choice"); tc && tc->is_object()) {
         std::string ttype = tc->has("type") ? tc->at("type").as_string_or("auto") : "auto";
         if (ttype == "tool" && tc->has("name")) {
             req.format_opts.tool_choice = tc->at("name").as_string_or("auto");
+            tool_choice_named = true;
+            tool_choice_name = req.format_opts.tool_choice;
         } else {
             req.format_opts.tool_choice = ttype;
+            if (ttype == "any") tool_choice_required = true;
         }
     }
 
@@ -1300,6 +1364,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             bool first = true;
             for (const auto& t : tools->a_val) {
                 if (!t.is_object() || !t.has("name")) continue;
+                if (tool_choice_named && t.at("name").as_string_or("") != tool_choice_name) continue;
                 if (!first) tjson += ", ";
                 first = false;
                 tjson += "{\"type\": \"function\", \"function\": {\"name\": ";
@@ -1316,6 +1381,15 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             }
             tjson.push_back(']');
             if (!first) req.format_opts.tools_json = std::move(tjson);
+            else if (tool_choice_named) {
+                send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error",
+                                     "tool_choice names an unknown tool: " + tool_choice_name);
+                return;
+            }
+        } else if (tool_choice_named) {
+            send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error",
+                                 "tool_choice names an unknown tool: " + tool_choice_name);
+            return;
         }
     }
 
@@ -1399,6 +1473,9 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             }
         }
     }
+
+    apply_forced_tool_choice_directive(req.messages, tool_choice_required,
+                                       tool_choice_named ? tool_choice_name : "");
 
     // Pre-tokenize prompt and check Anthropic context overflow BEFORE queuing!
     auto formatted = tokenizer_.format_chat_v15_multimodal(req.messages, req.format_opts);

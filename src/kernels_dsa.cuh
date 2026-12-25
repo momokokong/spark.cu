@@ -8,6 +8,7 @@
 //   - MTP KV cache: BF16 ([K(256) | V(256)])
 //   - Indexer: 4 heads, dim = 128, topk = 2048, upward power-of-2 FP32 scales, c_w = 1/sqrt(512)
 
+#include "kernels_mxfp4.cuh"
 #include "kernels_fp8.cuh"
 
 #include <cuda_runtime.h>
@@ -15,6 +16,8 @@
 #include <cuda_fp8.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <cmath>
 
 namespace chonk::kernels {
@@ -757,6 +760,578 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_4k_kernel(
     if (tid == 0) topk_len[t] = topk;
 }
 
+// ============================================================================
+// 4e. Two-Level Exact Top-K (block-bound shortlist) for long prefill rows.
+//
+//     The score kernel publishes a per-(row, 4096-key-block) score maximum as a side
+//     channel (see dsa_indexer_score_tc_prefill_kernel). This kernel walks the blocks in
+//     descending bound order and only re-reads blocks that can still contain a top-k
+//     member under the exact tie rule "higher score wins, equal score prefers the smaller
+//     index" — the same rule the 3-pass radix selector implements (emit_pass writes keys
+//     > thresh first, then keys == thresh, both in ascending index order):
+//
+//       scan block b  iff  bound[b] > worst_key
+//                       || (bound[b] == worst_key && b * 4096 <= worst_idx)
+//
+//     where (worst_key, worst_idx) is the current k-th best. A block whose bound is
+//     strictly below the k-th best cannot contain a top-k member, so it is skipped
+//     without touching DRAM. Ties at the bound force a scan (rare, still exact).
+//
+//     Output layout matches dsa_indexer_select_topk_kernel bit-for-bit:
+//     [keys > thresh by ascending index] ++ [keys == thresh by ascending index].
+//     The candidate order is maintained as packed (ordered_key, index) u64 pairs sorted
+//     "descending key, ascending index on ties".
+// ============================================================================
+constexpr int kIdxTopkMax = 2048;
+constexpr int kIdxSelBlockKeys = 4096;
+constexpr int kIdxSelMaxBlocks = 256; // 256 * 4096 = 1M keys
+constexpr int kIdxShortlistMinLen = 8192; // shortlist is only worth it above two 4096-blocks
+
+__device__ __forceinline__ uint64_t tp_pack(uint32_t key, uint32_t idx) {
+    return (static_cast<uint64_t>(key) << 32) | idx;
+}
+__device__ __forceinline__ uint32_t tp_key(uint64_t p) { return static_cast<uint32_t>(p >> 32); }
+__device__ __forceinline__ uint32_t tp_idx(uint64_t p) { return static_cast<uint32_t>(p); }
+
+// Strict "a sorts before b": higher ordered key first; equal key -> smaller index first.
+__device__ __forceinline__ bool tp_before(uint64_t a, uint64_t b) {
+    const uint32_t ka = tp_key(a), kb = tp_key(b);
+    return (ka != kb) ? (ka > kb) : (tp_idx(a) < tp_idx(b));
+}
+
+struct TpDesc {
+    __device__ __forceinline__ bool operator()(uint64_t a, uint64_t b) const { return tp_before(a, b); }
+};
+struct U64Asc {
+    __device__ __forceinline__ bool operator()(uint64_t a, uint64_t b) const { return a < b; }
+};
+
+// In-place bitonic sort of n (power-of-two) u64 elements; nthreads = blockDim.x.
+template <class Cmp>
+__device__ __forceinline__ void bitonic_sort_u64(uint64_t* a, int n, Cmp cmp, int tid, int nthreads) {
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n; i += nthreads) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const bool want_asc = ((i & k) == 0);
+                    const uint64_t x = a[i], y = a[l];
+                    const bool swap_needed = want_asc ? cmp(y, x) : cmp(x, y);
+                    if (swap_needed) { a[i] = y; a[l] = x; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Exact top-k of n distinct packed (key<<32 | idx) pairs under (key desc, idx asc).
+// The flipped domain p ^ 0xFFFFFFFF orders exactly that way, so a histogram-only
+// radix SELECT (no scatter, therefore no stability requirement) finds the exact
+// k-th value; one compaction scan collects the >= k-th set (exactly topk entries,
+// distinct values) and the caller's layout sort orders them. Faster and simpler
+// than a full sort of the candidate arena.
+// Returns false without touching out_row if the input violates the distinct-index
+// contract (or n/topk are out of range), so callers can take their exact fallback
+// instead of silently truncating an over-full selection.
+__device__ __forceinline__ bool select_topk_pairs_desc(
+    const uint64_t* __restrict__ a, int n, int32_t* out_row, int topk,
+    int tid, int nthreads, uint32_t* hist, uint64_t* sel) {
+
+    constexpr int kSelCap = kIdxTopkMax;
+    if (topk <= 0 || topk > kSelCap || n < topk) return false;
+    const uint64_t kFlip = 0xFFFFFFFFull;
+
+    // 1. Radix-select the k-th largest flipped value (8 histogram-only passes).
+    //    prefix/remaining are cross-thread state and must be __shared__.
+    __shared__ uint64_t sh_prefix;
+    __shared__ int sh_remaining;
+    if (tid == 0) { sh_prefix = 0ull; sh_remaining = topk; }
+    __syncthreads();
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nthreads) hist[i] = 0u;
+        __syncthreads();
+        const uint64_t pfx = sh_prefix;
+        const uint64_t pfx_mask = (shift == 56) ? 0ull : (~((1ull << (shift + 8)) - 1ull));
+        for (int i = tid; i < n; i += nthreads) {
+            const uint64_t fv = a[i] ^ kFlip;
+            if ((fv & pfx_mask) == pfx) atomicAdd(&hist[(fv >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = sh_remaining;
+            for (int b = 255; b >= 0; --b) {
+                int c = (int)hist[b];
+                if (rem <= c) { sh_prefix |= ((uint64_t)b << shift); sh_remaining = rem; break; }
+                rem -= c;
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t thresh_f = sh_prefix; // flipped domain: the k-th largest under (key desc, idx asc)
+
+    // 2. Collect the top-k set: every pair with flipped value >= thresh_f should be
+    //    exactly topk of them because all packed values are distinct. Guard the
+    //    destination and reject any over/under-full result instead of truncating it.
+    __shared__ int sel_n, sel_over;
+    if (tid == 0) { sel_n = 0; sel_over = 0; }
+    __syncthreads();
+    {
+        uint64_t buf[8];
+        int nb = 0;
+        auto flush = [&]() {
+            if (nb == 0) return;
+            const int base = atomicAdd(&sel_n, nb);
+            for (int i = 0; i < nb; ++i) {
+                if (base + i < topk) sel[base + i] = buf[i];
+                else atomicMax(&sel_over, 1);
+            }
+            nb = 0;
+        };
+        for (int i = tid; i < n; i += nthreads) {
+            if ((a[i] ^ kFlip) >= thresh_f) {
+                buf[nb++] = a[i];
+                if (nb == 8) flush();
+            }
+        }
+        flush();
+    }
+    __syncthreads();
+    if (sel_n != topk || sel_over) return false;
+
+    // 3. Emit in the radix selector's layout: [key > thresh by idx asc] ++
+    //    [key == thresh by idx asc], via (group, idx) sort over the selected set.
+    const uint32_t thresh_key = (uint32_t)(thresh_f >> 32); // flip leaves the key field intact
+    for (int i = tid; i < kSelCap; i += nthreads) {
+        if (i < topk) {
+            const uint64_t p = sel[i];
+            const uint32_t gg = (tp_key(p) == thresh_key) ? 1u : 0u;
+            sel[i] = ((uint64_t)gg << 32) | tp_idx(p);
+        } else {
+            sel[i] = ((uint64_t)1u << 32) | 0xffffffffu;
+        }
+    }
+    __syncthreads();
+    bitonic_sort_u64(sel, kSelCap, U64Asc{}, tid, nthreads);
+    __syncthreads();
+    for (int i = tid; i < topk; i += nthreads) out_row[i] = (int32_t)tp_idx(sel[i]);
+    __syncthreads();
+    return true;
+}
+
+
+__global__ void __launch_bounds__(256) dsa_indexer_select_topk_shortlist_kernel(
+    const float* __restrict__ scores,     // [T, score_stride]
+    const float* __restrict__ block_max,  // [T, bm_stride] per-4096-key score maxima
+    int bm_stride,
+    int32_t* __restrict__ topk_out,       // [T, topk]
+    int32_t* __restrict__ topk_len,       // [T]
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T) {
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (seq_len <= topk) {
+        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) topk_len[t] = seq_len;
+        return;
+    }
+
+    constexpr int kMaxTopk = kIdxTopkMax;
+    constexpr int kBlockKeys = kIdxSelBlockKeys;
+    constexpr int kMaxBlocks = kIdxSelMaxBlocks;
+
+    // Static shared memory: 51,216 bytes (~50 KiB): cand(16 KiB) + blk(32 KiB) + border(2 KiB).
+    // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
+    // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
+    __shared__ uint64_t cand[kMaxTopk];
+    __shared__ uint64_t blk[kBlockKeys];
+    __shared__ uint64_t border[kMaxBlocks];
+
+    const int n_blocks = (seq_len + kBlockKeys - 1) / kBlockKeys;
+    // Unreachable in production: cfg_.dsa.topk = 2048 and max_seq_len <= 1M.
+    if (topk > kMaxTopk || n_blocks > kMaxBlocks) {
+        if (tid == 0) {
+            topk_len[t] = 0;
+            printf("dsa_indexer_select_topk_shortlist_kernel: row %d unsupported (topk=%d, n_blocks=%d, "
+                   "limits 2048 / 256); emitting an empty selection\n",
+                   t, topk, n_blocks);
+        }
+        return;
+    }
+    const float* srow = scores + static_cast<size_t>(t) * score_stride;
+    const float* brow = block_max + static_cast<size_t>(t) * bm_stride;
+    const uint64_t pad = tp_pack(0u, 0xffffffffu); // strictly worse than any real pair
+
+    // 1. Block bounds -> walk order (bound desc, block id asc). Inactive slots sort last.
+    for (int b = tid; b < kMaxBlocks; b += blockDim.x) {
+        border[b] = (b < n_blocks)
+            ? tp_pack(float_to_ordered_u32(brow[b]), static_cast<uint32_t>(b))
+            : tp_pack(0u, 0x7fffffffu);
+    }
+    __syncthreads();
+    bitonic_sort_u64(border, kMaxBlocks, TpDesc{}, tid, blockDim.x);
+    __syncthreads();
+
+    // 2. Walk blocks; scan only those that can still hold a top-k member.
+    __shared__ int cand_n;
+    if (tid == 0) cand_n = 0;
+    __syncthreads();
+    for (int bi = 0; bi < n_blocks; ++bi) {
+        const int b = static_cast<int>(tp_idx(border[bi]));
+        const uint32_t bk = tp_key(border[bi]);
+        if (cand_n >= topk) {
+            const uint64_t w = cand[topk - 1];
+            const bool scan = (bk > tp_key(w)) ||
+                              (bk == tp_key(w) && static_cast<uint32_t>(b * kBlockKeys) <= tp_idx(w));
+            if (!scan) break;
+        }
+        const int b0 = b * kBlockKeys;
+        const int blk_n = min(kBlockKeys, seq_len - b0);
+        for (int j = tid; j < kBlockKeys; j += blockDim.x) {
+            blk[j] = (j < blk_n)
+                ? tp_pack(float_to_ordered_u32(srow[b0 + j]), static_cast<uint32_t>(b0 + j))
+                : pad;
+        }
+        __syncthreads();
+        // Block's own top min(topk, blk_n) land at blk[0..]; the rest can never enter the
+        // union's top-k (the block alone already has 2048 elements ahead of them).
+        bitonic_sort_u64(blk, kBlockKeys, TpDesc{}, tid, blockDim.x);
+        __syncthreads();
+        // Merge: replace the block's tail half with the running candidates and re-sort.
+        // Union top-k is a subset of (block top-2048) U cand.
+        for (int i = tid; i < kMaxTopk; i += blockDim.x) {
+            blk[kMaxTopk + i] = (i < cand_n) ? cand[i] : pad;
+        }
+        __syncthreads();
+        bitonic_sort_u64(blk, kBlockKeys, TpDesc{}, tid, blockDim.x);
+        __syncthreads();
+        {
+            const int new_n = min(topk, cand_n + min(topk, blk_n));
+            for (int i = tid; i < new_n; i += blockDim.x) cand[i] = blk[i];
+            __syncthreads();
+            if (tid == 0) cand_n = new_n;
+        }
+        __syncthreads();
+    }
+
+    // 3. Emit in the radix selector's layout: [key > thresh by idx asc] ++ [key == thresh
+    //    by idx asc]. Pack (group, idx) and sort ascending; pads sort last.
+    {
+        const uint32_t thresh = tp_key(cand[topk - 1]);
+        for (int i = tid; i < kMaxTopk; i += blockDim.x) {
+            if (i < topk) {
+                const uint64_t p = cand[i];
+                const uint32_t g = (tp_key(p) == thresh) ? 1u : 0u;
+                blk[i] = (static_cast<uint64_t>(g) << 32) | tp_idx(p);
+            } else {
+                blk[i] = (static_cast<uint64_t>(1u) << 32) | 0xffffffffu;
+            }
+        }
+        __syncthreads();
+        bitonic_sort_u64(blk, kMaxTopk, U64Asc{}, tid, blockDim.x);
+        __syncthreads();
+        for (int i = tid; i < topk; i += blockDim.x) out_row[i] = static_cast<int32_t>(tp_idx(blk[i]));
+        if (tid == 0) topk_len[t] = topk;
+    }
+}
+
+// Fill helper for the top-k block-bound side channel: the floor must be a true -FLT_MAX so
+// atomic_maxf lifts it to the real block maxima (a higher floor would overestimate negative
+// blocks and defeat the shortlist pruning).
+__global__ void dsa_fill_float_kernel(float* __restrict__ p, int n, float v) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = v;
+}
+inline void launch_dsa_fill_float(float* p, int n, float v, cudaStream_t stream = 0) {
+    if (n <= 0) return;
+    const int blocks = (n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096;
+    dsa_fill_float_kernel<<<blocks, 256, 0, stream>>>(p, n, v);
+}
+
+// ============================================================================
+// 4f. Fused single-read exact Top-K (candidate-cache select).
+//
+//     One streaming pass collects every value above a sampled floor into a compact
+//     (key, idx) cache. Exactness lemma: if the pass drops nothing (no overflow) and
+//     the cache holds >= k entries, then the true top-k is a subset of the cache --
+//     everything outside it is below the floor, which is <= the cached k-th value.
+//     Selection is then one sort of the cache under the radix selector's tie rule
+//     ("higher key wins, equal key prefers the smaller index") plus the layout sort
+//     ([key > thresh by idx asc] ++ [key == thresh by idx asc]), reproducing
+//     dsa_indexer_select_topk_kernel bit-for-bit.
+//
+//     When the lemma's conditions fail (adversarial floor, or >4096 values above it,
+//     e.g. rows with a huge tie mass at 0), the kernel falls back to the proven
+//     3-pass radix selector on the same row. Worst case equals the old cost; typical
+//     rows cost one DRAM read instead of two to three.
+// ============================================================================
+constexpr int kIdxFastCacheCap = 4096;
+constexpr int kIdxFastSamples = 1024;
+constexpr int kIdxFastSampleTarget = 3000;
+
+__global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    const unsigned char* __restrict__ only_rows = nullptr) {
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+    // One block per row: every thread in the block sees the same flag, so this early
+    // return is block-uniform and cannot skip a __syncthreads() for only part of the block.
+    if (only_rows != nullptr && !only_rows[t]) return; // repair pass: touch flagged rows only
+
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (seq_len <= topk) {
+        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) topk_len[t] = seq_len;
+        return;
+    }
+
+    constexpr int kCacheCap = kIdxFastCacheCap;
+    __shared__ uint64_t cand[kCacheCap]; // (ordered_key, idx); reused as s_keys[8192] in fallback
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sums[8];
+    __shared__ int warp_cnt[2][8];
+    __shared__ int cand_n, overflow;
+    __shared__ uint32_t floor_key;
+
+    const float* srow = scores + static_cast<size_t>(t) * score_stride;
+
+    // ---- Sample to place the cache floor at roughly the target-quantile: the
+    //      cached volume then brackets the top-k mass with slack in both directions.
+    {
+        constexpr int kSamples = kIdxFastSamples;
+        const int stride = max(1, seq_len / kSamples);
+        for (int i = tid; i < kSamples; i += blockDim.x) {
+            const int s = min(seq_len - 1, i * stride);
+            cand[i] = tp_pack(float_to_ordered_u32(srow[s]), 0u);
+        }
+        __syncthreads();
+        // Descending sort of the samples (pair-idx 0).
+        bitonic_sort_u64(cand, kSamples, TpDesc{}, tid, blockDim.x);
+        __syncthreads();
+        const int want = min(kSamples - 1,
+                             (int)((int64_t)kSamples * kIdxFastSampleTarget / max(1, seq_len)));
+        if (tid == 0) floor_key = tp_key(cand[want]);
+        __syncthreads();
+    }
+
+    // ---- Pass 0: one DRAM read -> candidate cache (batched appends: one atomic
+    //      per 8 survivors instead of one per survivor).
+    if (tid == 0) { cand_n = 0; overflow = 0; }
+    __syncthreads();
+    {
+        const int n_f4 = seq_len >> 2;
+        const bool f4_aligned = ((reinterpret_cast<uintptr_t>(srow) & 15u) == 0u);
+        const float4* srow_f4 = reinterpret_cast<const float4*>(srow);
+        uint64_t buf[8];
+        int nb = 0;
+        auto flush = [&]() {
+            if (nb == 0) return;
+            const int base = atomicAdd(&cand_n, nb);
+            for (int i = 0; i < nb; ++i) {
+                if (base + i < kCacheCap) cand[base + i] = buf[i];
+                else atomicMax(&overflow, 1);
+            }
+            nb = 0;
+        };
+        auto proc = [&](float v, int s) {
+            const uint32_t key = float_to_ordered_u32(v);
+            if (key >= floor_key) {
+                buf[nb++] = tp_pack(key, static_cast<uint32_t>(s));
+                if (nb == 8) flush();
+            }
+        };
+        if (f4_aligned) {
+            for (int i = tid; i < n_f4; i += blockDim.x) {
+                const float4 fv = ld_nc_f4(srow_f4 + i);
+                const int s0 = i << 2;
+                proc(fv.x, s0); proc(fv.y, s0 + 1); proc(fv.z, s0 + 2); proc(fv.w, s0 + 3);
+            }
+        } else {
+            for (int i = tid; i < n_f4 * 4; i += blockDim.x) proc(srow[i], i);
+        }
+        const int rem_s = (n_f4 << 2) + tid;
+        if (rem_s < seq_len) proc(srow[rem_s], rem_s);
+        flush();
+    }
+    __syncthreads();
+
+    // ---- Exactness lemma: no drops and >= k cached => top-k is inside the cache.
+    const int cn = min(cand_n, kCacheCap);
+    const bool fast = (overflow == 0) && (cand_n >= topk) && (cn >= topk);
+
+    if (fast) {
+        // Exact top-k of the cache under (key desc, idx asc) + radix layout.
+        __shared__ uint32_t rhist[256];
+        __shared__ uint64_t sel[kIdxTopkMax];
+        if (select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel)) {
+            if (tid == 0) topk_len[t] = topk;
+            return;
+        }
+        // Non-distinct cache (should be impossible): use the proven row selector.
+    }
+
+    // ---- Fallback: proven 3-pass radix select over the full row (cand -> s_keys).
+    // NOTE: the impl communicates these across threads -- they must be __shared__, exactly
+    // as dsa_indexer_select_topk_kernel declares them (thread-locals make it racy).
+    __shared__ uint32_t sh_prefix_val, sh_p0_count, sh_cand_cnt;
+    __shared__ int sh_remaining;
+    dsa_select_topk_impl<false, 8192>(
+        srow, out_row, seq_len, topk, pos_start, 0u,
+        reinterpret_cast<uint32_t*>(cand), hist, warp_sums, warp_cnt,
+        sh_prefix_val, sh_p0_count, sh_cand_cnt, sh_remaining);
+    if (tid == 0) topk_len[t] = topk;
+}
+
+// ============================================================================
+// 4g. Certified Streaming Top-2048: pilot threshold + compact select.
+//
+//   Stage A2 (thresh): per query, pick tau = the rank-r largest pilot score with
+//   r chosen so the full row is expected to hold ~kSurvivorTarget keys >= tau.
+//   force_mode faults the threshold deliberately (1: FLT_MAX -> underflow,
+//   2: 0 -> overflow-prone) to exercise the certified repair path.
+//
+//   Stage C (compact select): if the arena holds every key >= tau (no overflow)
+//   and holds >= topk entries, its top-k is the row's exact top-k -- everything
+//   missed is below tau <= the stored k-th. Rows failing certification are
+//   flagged for the exact repair pass (row recompute + proven row selector).
+// ============================================================================
+constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap for pilot noise
+
+// Candidate arena capacity is chosen by the caller's cand_stride. The compact select
+// kernel is templated on the shared copy capacity (4096 or 8192 entries); the launcher
+// picks the smallest variant that covers cand_stride and certifies against cand_stride.
+
+__global__ void dsa_indexer_pilot_thresh_kernel(
+    const float* __restrict__ pilot,   // [T, pilot_stride]
+    int pilot_stride,
+    int S, int sample_step,
+    int pos_start, int topk, int cand_stride,
+    int force_mode,
+    uint32_t* __restrict__ tau_ord) {
+
+    const int q = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_keys = pos_start + q + 1;
+
+    if (n_keys <= cand_stride) {
+        // Whole row fits in the arena: tau = 0 admits every key.
+        if (tid == 0) tau_ord[q] = 0u;
+        return;
+    }
+    if (force_mode == 1) { if (tid == 0) tau_ord[q] = 0xFFFFFFFFu; return; }
+    if (force_mode == 2) { if (tid == 0) tau_ord[q] = 0u; return; }
+
+    // Valid samples: ordinal m covers key m*step; only keys <= pos_start + q count.
+    int s_valid = 0;
+    if (sample_step > 0) s_valid = min(S, (pos_start + q) / sample_step + 1);
+    int rank_r = (int)(((int64_t)kIdxSurvivorTarget * s_valid) / max(1, n_keys));
+    if (rank_r < 1) rank_r = 1;
+    if (rank_r > s_valid) rank_r = s_valid;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix_bits;
+    __shared__ uint32_t remaining_k;
+    if (tid == 0) { prefix_bits = 0u; remaining_k = (uint32_t)rank_r; }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pfx = prefix_bits;
+        const uint32_t pfx_mask = (shift == 24) ? 0u : (~((1u << (shift + 8)) - 1u));
+        for (int m = tid; m < S; m += blockDim.x) {
+            const bool valid = (m * sample_step <= pos_start + q);
+            const uint32_t ord = valid ? float_to_ordered_u32(pilot[(size_t)q * pilot_stride + m]) : 0u;
+            const bool match = valid && ((ord & pfx_mask) == pfx);
+            if (match) atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t rem = remaining_k;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                uint32_t c = hist[b];
+                if (c >= rem) { chosen = (uint32_t)b; break; }
+                rem -= c;
+            }
+            prefix_bits = pfx | (chosen << shift);
+            remaining_k = rem;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) tau_ord[q] = prefix_bits;
+}
+
+template <int kCandCap>
+__global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
+    const uint64_t* __restrict__ cand,   // [T, kCandCap]
+    const unsigned int* __restrict__ cand_cnt,
+    int cand_stride,
+    int pos_start, int topk, int T,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    unsigned char* __restrict__ repair) {
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (seq_len <= topk) {
+        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) topk_len[t] = seq_len;
+        return;
+    }
+
+    const unsigned int n_raw = cand_cnt[t];
+    const unsigned int arena_cap = static_cast<unsigned int>(min(kCandCap, cand_stride));
+    // Rows outside the band are exact-repaired via the row path.
+    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= arena_cap);
+    if (!certified) {
+        // Underflow (fewer than topk keys >= tau) or overflow (arena full):
+        // exact repair pass recomputes the row and uses the row-based selector.
+        if (tid == 0) repair[t] = 1;
+        return;
+    }
+
+    // Static shared memory: kCandCap * 8 B + 17 KiB (82,976 B for 8192; 50,208 B for 4096).
+    // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
+    // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
+    __shared__ uint64_t s[kCandCap];
+    __shared__ uint64_t sel[kIdxTopkMax];
+    __shared__ uint32_t rhist[256];
+    const int n = (int)n_raw;
+    for (int i = tid; i < n; i += blockDim.x) {
+        s[i] = cand[static_cast<size_t>(t) * cand_stride + i];
+    }
+    __syncthreads();
+    if (tid == 0) repair[t] = 0;
+    if (!select_topk_pairs_desc(s, n, out_row, topk, tid, blockDim.x, rhist, sel)) {
+        if (tid == 0) repair[t] = 1;
+        return;
+    }
+    if (tid == 0) topk_len[t] = topk;
+}
+
 inline void launch_dsa_indexer_select_topk(
     const float* scores,
     int32_t* topk_out,
@@ -765,13 +1340,27 @@ inline void launch_dsa_indexer_select_topk(
     int score_stride,
     int topk,
     int T,
-    cudaStream_t stream = 0) {
+    cudaStream_t stream = 0,
+    const float* block_max = nullptr,
+    int bm_stride = 0) {
     if (T <= 0) return;
-    if (pos_start + T <= 4096) {
+    // The block-bound shortlist is exact and covered by tests/test_topk_equiv.cu, but for
+    // exact top-k with k=2048 its pruning premise is weak: the k-th best sits at the
+    // ~99.3rd percentile, so almost every 4096-key block's maximum exceeds it unless the
+    // top-k mass is block-clustered (measured: not the case for this model's indexer).
+    // Scanning unprunable blocks costs ~60x the radix path's streaming reads, so the
+    // caller opts in by passing the block maxima (the engine does so under
+    // SPARK_SHORTLIST=1 on the legacy row path).
+    if (block_max != nullptr && bm_stride > 0 && pos_start + T > kIdxShortlistMinLen &&
+        topk <= kIdxTopkMax && pos_start + T <= (kIdxSelMaxBlocks * kIdxSelBlockKeys)) {
+        dsa_indexer_select_topk_shortlist_kernel<<<T, 256, 0, stream>>>(
+            scores, block_max, bm_stride, topk_out, topk_len, pos_start, score_stride, topk, T);
+    } else if (pos_start + T <= 4096) {
         dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
     } else {
-        dsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
+        // Default long-row path: fused single-read candidate-cache select.
+        dsa_indexer_select_topk_fast_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
     }
 }

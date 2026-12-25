@@ -1118,6 +1118,8 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 dst.think_end_logit_bias = src.think_end_logit_bias;
                 dst.force_close_think = src.force_close_think;
             }
+            dst.remaining_think_tokens =
+                active[i].use_think_guard ? active[i].think_guard.remaining_think_tokens() : -1;
         }
 
         const uint64_t cur_b = static_cast<uint64_t>(n_act);
@@ -1241,11 +1243,27 @@ void ContinuousBatchScheduler::scheduler_loop() {
             int32_t primary_tok = forced_close ? think_end_id : out_ptr->token_id;
 
             if (accept_round_token(primary_tok) && !forced_close && out_ptr->num_extra_tokens > 0) {
-                const int32_t n_extra = std::min<int32_t>(31, out_ptr->num_extra_tokens);
+                int32_t n_extra = std::min<int32_t>(31, out_ptr->num_extra_tokens);
+                // Safety net for backends that do not honor remaining_think_tokens:
+                // never accept more thinking tokens than remain before the forced [/THINK].
+                if (slot.use_think_guard && slot.think_guard.in_thinking()) {
+                    n_extra = std::min<int32_t>(n_extra, slot.think_guard.remaining_think_tokens());
+                }
                 for (int32_t e = 0; e < n_extra; ++e) {
+                    // Extra tokens can enter thinking ([THINK]) or consume the last
+                    // remaining budget; re-check before each accepted extra.
+                    if (slot.use_think_guard && slot.think_guard.in_thinking() &&
+                        slot.think_guard.remaining_think_tokens() <= 0) {
+                        break;
+                    }
                     slot.desc.kv_pos += 1;
                     int32_t etok = slot.desc.force_close_think ? think_end_id : out_ptr->extra_tokens[e];
                     if (!accept_round_token(etok)) {
+                        break;
+                    }
+                    // Only stop extra emission when the guard actually forced a close;
+                    // natural [/THINK] transitions must keep emitting the committed visible tail!
+                    if (slot.desc.force_close_think) {
                         break;
                     }
                 }
