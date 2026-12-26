@@ -356,3 +356,31 @@ Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-c
 | **`88K` Cold Prefill** | `14,115.3 ms` (`6,167`) | **`11,221.5 ms` (`7,861`)** | `12,797.2 ms` (`6,893`) | **`+27.5%`** |
 | **Vision OCR 4-Case** | 4/4 PASS | **4/4 PASS (0 misses)** | **4/4 PASS (0 misses)** | Parity |
 | `tool_choice`: `auto`/`req`/`named` | PASS/PASS/PASS | **PASS/PASS/PASS** | **PASS/PASS/PASS** | Parity |
+
+---
+
+<a name="v10-5-1-zhtw-bias-t1zhtw"></a>
+## 繁體中文／English：`spark.cu v10.5.1-zhtw`（`Tier-1-zhTW` + `--zh-tw-bias -3.0`）三方 A/B 實測（Run 15/16）
+
+在 `v10.5.1-hybrid` 基礎上實作兩項零權重變動之台灣繁體中文專項強化（[`patches/spark_cu_v10_5_1_zhtw_bias_t1zhtw_band0.patch`](../patches/spark_cu_v10_5_1_zhtw_bias_t1zhtw_band0.patch)）：
+
+1. **`Tier-1-zhTW`（詞表子分層重排）**：將繁體／共用 CJK＋CJK 標點＋Emoji＋partial UTF-8 前置至 `Tier-1`，西方拉丁與簡體專屬 token 移至 `Tier-2`（仍保留完整 `Band-0 = 156,125`、`0.0000` trunk KL）；`Tier-1` 掃描列數自 **`63,488 → 42,752`（`-32.7%`）**。
+2. **`--zh-tw-bias -3.0`（原生靜態軟偏置）**：由 [`tools/gen_zh_tw_tables.py`](../tools/gen_zh_tw_tables.py) 依據 OpenCC `STCharacters`/`TSCharacters` 產生 [`src/zh_tw_tables.hpp`](../src/zh_tw_tables.hpp)（保護所有 Big5 台灣合法用字），於啟動時載入 **`5,203` 個簡體專屬 token（`-3.00`）＋ `17` 個大陸專屬 IT 詞組（`-1.50`）**（僅 **`1.00 MiB` VRAM**），於全部 `23/23` 處 FP8 rescore 核心內聯施加；**僅在 `allow_shortlist=true` 時生效**（日／韓／阿拉伯／西里爾語系自動零幹擾）。
+
+- **Binary**: `spark-cu-v10.5.1-zhtw-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `16M`, SHA-256 `a3c38da42473d41470c355cce7d65c24ed84ded2e034f8b88dcd0a6251ab0cec`)
+
+| Benchmark (1× DGX Spark `GB10`, `v10-crown`) | `v10.5.1-hybrid` (Run 13) | 純 `Tier-1-zhTW` (Run 15) | **`v10.5.1-zhtw` (Run 16 🏆)** | `Run 16` vs `Run 13` |
+|---|---:|---:|---:|---:|
+| **`Tier-1` Scan Rows** | `63,488` | **`42,752` (`-32.7%`)** | **`42,752` (`-32.7%`)** | **`-32.7%`** |
+| **Purity `<think>` Simplified Chars** | `152` | `139` | **`0`** | **100% eliminated** |
+| **Purity Visible Simplified / Bare CN-IT** | `0` / `0` | `0` / `0` | **`0` / `0`** | Parity |
+| **Verbatim Quote Escape Hatch** | PASS | PASS | **PASS** | Preserved |
+| **Purity Mean E2E tok/s** | `97.17` | `96.56` | **`101.27 tok/s`** | **`+4.2%`** |
+| **`zh_prose_low_t0` Median (Peak)** | `104.52` (`104.71`) | **`109.40`** (`111.37`) | `106.33` (**`147.07`**) | **`+1.7%`** |
+| **`en_code_t0` Median** | `95.14` | `94.16` | **`98.17`** | **`+3.2%`** |
+| **`conc_4_zh` (4-stream agg)** | `160.62 agg` | **`166.97 agg`** | **`165.90 agg`** | **`+3.3%`** |
+| **`Tech2Wild C1` Median / Agg** | **`137.10`** / `119.64` | `133.96` / `121.45` | `135.31` / **`122.38`** | **AGG `+2.3%`** |
+| **`44K` / `88K` Cold Prefill** | `7,953` / `7,861` | `7,861` / **`7,888`** | **`7,980`** / `7,858` | Parity |
+| **`tb32` (`ans980`)** | `False` | `False` | **`True`** | Improved |
+| **`tool_choice`: `auto`/`req`/`named`** | PASS/PASS/PASS | PASS/PASS/PASS | **PASS/PASS/PASS** | Parity |
+| **Post-`88K` `MemAvailable`** | `22.36 GiB` | `22.32 GiB` | **`23.07 GiB`** | `+0.71 GiB` |
