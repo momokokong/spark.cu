@@ -4361,7 +4361,8 @@ __global__ void rescore_candidates_fp8_kernel(
     uint64_t* __restrict__ packed_best,  // [1] pre-zeroed (nullable)
     int V,
     int num_cands,
-    float* __restrict__ out_scores = nullptr) {
+    float* __restrict__ out_scores = nullptr,
+    const float* __restrict__ d_static_bias = nullptr) {
 
     const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
@@ -4404,6 +4405,7 @@ __global__ void rescore_candidates_fp8_kernel(
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
     if (lane == 0) {
+        if (d_static_bias != nullptr) acc += __ldg(d_static_bias + row);
         if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
         if (out_scores != nullptr) out_scores[c_idx] = acc;
     }
@@ -4421,7 +4423,8 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel(
     int M,
     int V,
     int num_cands,
-    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+    float* __restrict__ out_scores_all = nullptr,   // optional [M, num_cands]
+    const float* __restrict__ d_static_bias = nullptr) {
 
     const int m = blockIdx.y;
     if (m >= M || num_cands <= 0) return;
@@ -4482,6 +4485,7 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel(
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
     if (lane == 0) {
+        if (d_static_bias != nullptr) acc += __ldg(d_static_bias + row);
         if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
         if (out_scores != nullptr) out_scores[c_idx] = acc;
     }
@@ -4546,7 +4550,8 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
     int V,
     int num_cands,
     int V_per = 1,
-    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+    float* __restrict__ out_scores_all = nullptr,   // optional [M, num_cands]
+    const float* __restrict__ d_static_bias = nullptr) {
 
     const int m = blockIdx.y;
     if (m >= M || num_cands <= 0) return;
@@ -4605,6 +4610,7 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
     if (lane == 0) {
+        if (d_static_bias != nullptr) acc += __ldg(d_static_bias + row);
         if (d_batch_bias_tok != nullptr && d_batch_bias_val != nullptr) {
             const int b = (V_per > 1) ? (m / V_per) : m;
             const int32_t bt = __ldg(d_batch_bias_tok + b);
@@ -4630,13 +4636,14 @@ inline void launch_rescore_candidates_fp8_batch_v9(
     int num_cands = 64,
     int V_per = 1,
     float* out_scores_all = nullptr,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    const float* d_static_bias = nullptr) {
     if (M <= 0 || num_cands <= 0) return;
     dim3 grid((num_cands + 3) / 4, M);
     rescore_candidates_fp8_batch_kernel_v9<<<grid, 128, 0, stream>>>(
         W, S, h_rows, cand_ids_all, packed_best_all,
         d_batch_bias_tok, d_batch_bias_val,
-        M, V, num_cands, V_per, out_scores_all);
+        M, V, num_cands, V_per, out_scores_all, d_static_bias);
 }
 
 __global__ void rescore_candidates_mxfp4_kernel(
@@ -4799,7 +4806,8 @@ __global__ void rescore_candidates_int4_g32_batch_kernel(
     int M,
     int V,
     int num_cands,
-    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+    float* __restrict__ out_scores_all = nullptr,   // optional [M, num_cands]
+    const float* __restrict__ d_static_bias = nullptr) {
 
     const int m = blockIdx.y;
     if (m >= M || num_cands <= 0) return;

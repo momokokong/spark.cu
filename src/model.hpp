@@ -195,7 +195,8 @@ struct EngineOptions {
     DraftHeadMode draft_head = DraftHeadMode::None; // Fast quantized draft LM head for MTP steps + exact rescore
     std::vector<int32_t> draft_shortlist_ids;       // Optional 3-Tier FR-Spec vocab permutation (Tier0: Hot ASCII+Punct, Tier1: Western Latin, Band0: full Latin+ASCII, Band1: UTF-8)
     int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct) when draft_shortlist_ids covers full 262K!
-    int draft_shortlist_latin_size = 0;             // Wave 7B Tier-1 cutoff (Tier0 + ALL 14.8K Western-Latin accented tokens for FR/PT/ES/DE/IT!)
+    int draft_shortlist_latin_size = 0;             // Wave 7B/zh-TW Tier-1 cutoff (Tier0 + Traditional/shared CJK + Emoji + partial UTF-8)
+    std::vector<float> static_logit_bias;           // Optional per-vocab-ID soft logit bias applied when allow_shortlist=true (--zh-tw-bias)
     int draft_vocab_size = 0;        // 0 = full shortlist/262K; 24576|32768|65536 = FR-Spec hot ASCII+Punct shortlist!
     bool load_mtp = true;            // Load MTP-3 drafter weights
     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
@@ -1460,6 +1461,7 @@ private:
     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
     uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768]
     __half2* d_draft_w2_sm_ = nullptr;        // [draft_vocab_size_, 48]
+    float*   d_static_logit_bias_ = nullptr;  // [vocab_size] optional --zh-tw-bias soft bias table
     uint8_t* d_draft_int4_w_ = nullptr;       // [draft_vocab_size_, 1536]
     __half2* d_draft_int4_sm_ = nullptr;      // [draft_vocab_size_, 96]
 
