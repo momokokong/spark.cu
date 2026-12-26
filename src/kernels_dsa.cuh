@@ -50,12 +50,13 @@ __device__ __forceinline__ float dsa_upward_pow2_scale(float amax) {
 //    Grid = (T), Block = 128 threads (4 warps: warp 0=K0, warp 1=K1, warp 2=V0, warp 3=V1)
 // ============================================================================
 __global__ void dsa_kv_write_fp8_kernel(
-    const __nv_bfloat16* __restrict__ K_in, // [T, 256]
-    const __nv_bfloat16* __restrict__ V_in, // [T, 256]
+    const __nv_bfloat16* __restrict__ K_in, // [T, 256] (or qkv_base [T, qkv_stride] when qkv_stride > 0)
+    const __nv_bfloat16* __restrict__ V_in, // [T, 256] (unused when qkv_stride > 0)
     Fp8KvRow528* __restrict__ kv_cache,     // [pool_tokens]
     int pos_start,
     int T,
-    const int32_t* __restrict__ page_table = nullptr) {
+    const int32_t* __restrict__ page_table = nullptr,
+    int qkv_stride = 0) {
 
     const int t = blockIdx.x;
     if (t >= T) return;
@@ -65,7 +66,9 @@ __global__ void dsa_kv_write_fp8_kernel(
     // Each warp handles 128 elements (4 elements per lane)!
     const bool is_v = (warp >= 2);
     const int grp = warp & 1; // 0: [0..127], 1: [128..255]
-    const __nv_bfloat16* src = (is_v ? V_in : K_in) + static_cast<size_t>(t) * 256 + grp * 128;
+    const __nv_bfloat16* src = (qkv_stride > 0)
+        ? (K_in + static_cast<size_t>(t) * static_cast<size_t>(qkv_stride) + (is_v ? 4352 : 4096) + grp * 128)
+        : ((is_v ? V_in : K_in) + static_cast<size_t>(t) * 256 + grp * 128);
 
     float vals[4];
     float amax = 0.0f;
@@ -95,6 +98,19 @@ __global__ void dsa_kv_write_fp8_kernel(
         if (is_v) row.scale_v[grp] = scale;
         else      row.scale_k[grp] = scale;
     }
+}
+
+inline void launch_dsa_kv_write_fp8_strided(
+    const __nv_bfloat16* qkv_base,
+    Fp8KvRow528* kv_cache,
+    int pos_start,
+    int T,
+    int qkv_stride = 4608,
+    const int32_t* page_table = nullptr,
+    cudaStream_t stream = 0) {
+    if (T <= 0) return;
+    dsa_kv_write_fp8_kernel<<<T, 128, 0, stream>>>(
+        qkv_base, nullptr, kv_cache, pos_start, T, page_table, qkv_stride);
 }
 
 __global__ void dsa_kv_write_bf16_kernel(
@@ -350,7 +366,28 @@ __global__ void __launch_bounds__(128, 4) dsa_indexer_score_kernel(
     }
 }
 
-// ============================================================================
+// Warp-aggregated SMEM histogram helpers (used by prefill fast-select)
+__device__ __forceinline__ void dsa_warp_hist_add_sync(uint32_t* hist, uint32_t bin, bool valid, int lane) {
+    const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, valid);
+    if (!valid) return;
+    const uint32_t peers = __match_any_sync(vmask, bin);
+    if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
+        atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(peers)));
+    }
+}
+
+__device__ __forceinline__ void dsa_warp_append_u32_sync(
+    uint32_t* dst, uint32_t& cnt, uint32_t cap, uint32_t val, bool valid, int lane) {
+    const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, valid);
+    if (!valid) return;
+    const int leader = __ffs(static_cast<int>(vmask)) - 1;
+    uint32_t base = 0u;
+    if (lane == leader) base = atomicAdd(&cnt, static_cast<uint32_t>(__popc(vmask)));
+    base = __shfl_sync(vmask, base, leader);
+    const uint32_t slot = base + static_cast<uint32_t>(__popc(vmask & ((1u << lane) - 1u)));
+    if (slot < cap) dst[slot] = val;
+}
+
 // 4. Unified 3-Pass (11+11+10 bit) Parallel-Scanned Deterministic Top-K Core (Hypersonic V5)
 //    - seq_len <= 8192: 1 DRAM read -> SMEM s_keys[8192] for all 3 passes + emit!
 //    - seq_len > 8192 (up to 256K+):
@@ -683,7 +720,7 @@ __device__ __forceinline__ void dsa_select_topk_impl(
     emit_pass(false);
 }
 
-__global__ void dsa_indexer_select_topk_kernel(
+__global__ void __launch_bounds__(256, 2) dsa_indexer_select_topk_kernel(
     const float* __restrict__ scores, // [T, score_stride] (unused when seq_len <= topk)
     int32_t* __restrict__ topk_out,   // [T, topk]
     int32_t* __restrict__ topk_len,   // [T] actual count = min(topk, pos_t + 1)
@@ -705,7 +742,7 @@ __global__ void dsa_indexer_select_topk_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[8192];
+    __shared__ alignas(16) uint32_t s_keys[8192];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
@@ -744,7 +781,7 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_4k_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[4096];
+    __shared__ alignas(16) uint32_t s_keys[4096];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
@@ -825,96 +862,326 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* a, int n, Cmp cmp, in
     }
 }
 
+// Fast warp-accelerated in-place ascending bitonic sort of n (power-of-two, 2..2048) u32 elements.
+// Uses intra-warp __shfl_xor_sync for all j <= 16 stages (28 __syncthreads__ vs 66 for n=2048)
+// and 100% active threads on j >= 32 SMEM stages! Requires blockDim.x == 256.
+__device__ __forceinline__ void bitonic_sort_u32_fast(uint32_t* a, int n, int tid) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (n <= 1) return;
+    if (n < 32) {
+        if (warp == 0) {
+            uint32_t v = (lane < n) ? a[lane] : 0xFFFFFFFFu;
+            for (int k = 2; k <= n; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                    const bool want_asc = ((lane & k) == 0);
+                    const bool take_max = ((lane & j) != 0) ^ (!want_asc);
+                    v = take_max ? max(v, other) : min(v, other);
+                }
+            }
+            if (lane < n) a[lane] = v;
+        }
+        __syncthreads();
+        return;
+    }
+
+    const int n_blks = n >> 5;
+    // Stages k = 2, 4, 8, 16, 32: 100% intra-warp in registers (0 __syncthreads__!)
+    for (int blk = warp; blk < n_blks; blk += 8) {
+        uint32_t v = a[(blk << 5) + lane];
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+            const bool want_asc = (k < 32) ? ((lane & k) == 0) : ((blk & 1) == 0);
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                const bool take_max = ((lane & j) != 0) ^ (!want_asc);
+                v = take_max ? max(v, other) : min(v, other);
+            }
+        }
+        a[(blk << 5) + lane] = v;
+    }
+    __syncthreads();
+
+    // Stages k = 64 .. n: SMEM stages for j >= 32, then 100% intra-warp finish for j = 16..1!
+    for (int k = 64; k <= n; k <<= 1) {
+        for (int j = k >> 1; j >= 32; j >>= 1) {
+            const int mask_lo = j - 1;
+            for (int i = tid; i < (n >> 1); i += 256) {
+                const int lo = ((i & ~mask_lo) << 1) | (i & mask_lo);
+                const int hi = lo + j;
+                const bool want_asc = ((lo & k) == 0);
+                const uint32_t x = a[lo], y = a[hi];
+                if (want_asc ? (y < x) : (x < y)) {
+                    a[lo] = y;
+                    a[hi] = x;
+                }
+            }
+            __syncthreads();
+        }
+        for (int blk = warp; blk < n_blks; blk += 8) {
+            uint32_t v = a[(blk << 5) + lane];
+            const bool want_asc = (((blk << 5) & k) == 0);
+#pragma unroll
+            for (int j = 16; j > 0; j >>= 1) {
+                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                const bool take_max = ((lane & j) != 0) ^ (!want_asc);
+                v = take_max ? max(v, other) : min(v, other);
+            }
+            a[(blk << 5) + lane] = v;
+        }
+        __syncthreads();
+    }
+}
+
 // Exact top-k of n distinct packed (key<<32 | idx) pairs under (key desc, idx asc).
-// The flipped domain p ^ 0xFFFFFFFF orders exactly that way, so a histogram-only
-// radix SELECT (no scatter, therefore no stability requirement) finds the exact
-// k-th value; one compaction scan collects the >= k-th set (exactly topk entries,
-// distinct values) and the caller's layout sort orders them. Faster and simpler
-// than a full sort of the candidate arena.
-// Returns false without touching out_row if the input violates the distinct-index
-// contract (or n/topk are out of range), so callers can take their exact fallback
-// instead of silently truncating an over-full selection.
+// Fast 3-pass (11+11+10 bit) radix on 32-bit key using warp-aggregated SMEM histogram +
+// parallel warp-scan, optional tie-only 3-pass index radix ONLY when count(key == thresh) > needed,
+// and compact 32-bit warp-accelerated bitonic output aliasing hist_and_sel[2048] (8 KiB total!).
+// Output layout matches dsa_indexer_select_topk_kernel bit-for-bit:
+//   [key > thresh ascending by idx] ++ [key == thresh (smallest needed idx) ascending by idx].
+// Returns false without touching out_row if n/topk are out of range or duplicate boundary indices exist.
 __device__ __forceinline__ bool select_topk_pairs_desc(
     const uint64_t* __restrict__ a, int n, int32_t* out_row, int topk,
-    int tid, int nthreads, uint32_t* hist, uint64_t* sel) {
+    int tid, int nthreads, uint32_t* hist_and_sel, uint32_t* warp_sums) {
 
+    (void)nthreads;
     constexpr int kSelCap = kIdxTopkMax;
     if (topk <= 0 || topk > kSelCap || n < topk) return false;
-    const uint64_t kFlip = 0xFFFFFFFFull;
 
-    // 1. Radix-select the k-th largest flipped value (8 histogram-only passes).
-    //    prefix/remaining are cross-thread state and must be __shared__.
-    __shared__ uint64_t sh_prefix;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_round = (n + 255) & ~255;
+
+    __shared__ uint32_t sh_prefix;
+    __shared__ uint32_t sh_chosen_c;
     __shared__ int sh_remaining;
-    if (tid == 0) { sh_prefix = 0ull; sh_remaining = topk; }
-    __syncthreads();
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += nthreads) hist[i] = 0u;
-        __syncthreads();
-        const uint64_t pfx = sh_prefix;
-        const uint64_t pfx_mask = (shift == 56) ? 0ull : (~((1ull << (shift + 8)) - 1ull));
-        for (int i = tid; i < n; i += nthreads) {
-            const uint64_t fv = a[i] ^ kFlip;
-            if ((fv & pfx_mask) == pfx) atomicAdd(&hist[(fv >> shift) & 0xFFu], 1u);
+    __shared__ uint32_t sh_cnt;
+
+    auto scan_hist_2048 = [&](int shift) {
+        const int b_hi = 2047 - tid * 8;
+        uint32_t local_sum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) local_sum += hist_and_sel[b_hi - i];
+
+        uint32_t w_incl = local_sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
         }
+        if (lane == 31) warp_sums[warp] = w_incl;
         __syncthreads();
+
         if (tid == 0) {
-            int rem = sh_remaining;
-            for (int b = 255; b >= 0; --b) {
-                int c = (int)hist[b];
-                if (rem <= c) { sh_prefix |= ((uint64_t)b << shift); sh_remaining = rem; break; }
-                rem -= c;
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = warp_sums[w];
+                warp_sums[w] = run;
+                run += v;
             }
         }
         __syncthreads();
-    }
-    const uint64_t thresh_f = sh_prefix; // flipped domain: the k-th largest under (key desc, idx asc)
 
-    // 2. Collect the top-k set: every pair with flipped value >= thresh_f should be
-    //    exactly topk of them because all packed values are distinct. Guard the
-    //    destination and reject any over/under-full result instead of truncating it.
-    __shared__ int sel_n, sel_over;
-    if (tid == 0) { sel_n = 0; sel_over = 0; }
-    __syncthreads();
-    {
-        uint64_t buf[8];
-        int nb = 0;
-        auto flush = [&]() {
-            if (nb == 0) return;
-            const int base = atomicAdd(&sel_n, nb);
-            for (int i = 0; i < nb; ++i) {
-                if (base + i < topk) sel[base + i] = buf[i];
-                else atomicMax(&sel_over, 1);
+        const uint32_t my_end = warp_sums[warp] + w_incl;
+        const uint32_t my_beg = my_end - local_sum;
+        const uint32_t rem_u = static_cast<uint32_t>(sh_remaining);
+        if (my_beg < rem_u && rem_u <= my_end) {
+            uint32_t rem_cur = rem_u - my_beg;
+            int chosen = b_hi;
+            uint32_t chosen_c = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = hist_and_sel[b_hi - i];
+                if (rem_cur <= c) {
+                    chosen = b_hi - i;
+                    chosen_c = c;
+                    break;
+                }
+                rem_cur -= c;
             }
-            nb = 0;
-        };
-        for (int i = tid; i < n; i += nthreads) {
-            if ((a[i] ^ kFlip) >= thresh_f) {
-                buf[nb++] = a[i];
-                if (nb == 8) flush();
+            sh_remaining = static_cast<int>(rem_cur);
+            sh_prefix |= (static_cast<uint32_t>(chosen) << shift);
+            sh_chosen_c = chosen_c;
+        }
+        __syncthreads();
+    };
+
+    // 1. 3-pass (11+11+10 bit) radix select on 32-bit key (descending), with direct atomicAdd
+    //    for sparse buckets and unique-key Pass 2 short-circuit!
+    if (tid == 0) { sh_prefix = 0u; sh_chosen_c = 0u; sh_remaining = topk; }
+    for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n_round; i += 256) {
+        const bool ok = (i < n);
+        const uint32_t key = ok ? tp_key(a[i]) : 0u;
+        dsa_warp_hist_add_sync(hist_and_sel, key >> 21, ok, lane);
+    }
+    __syncthreads();
+    scan_hist_2048(21);
+
+    if (sh_chosen_c == 1u && sh_remaining == 1) {
+        const uint32_t pfx = sh_prefix;
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t key = tp_key(a[i]);
+            if ((key & 0xFFE00000u) == pfx) sh_prefix = key;
+        }
+        __syncthreads();
+    } else {
+        const uint32_t p0_c = sh_chosen_c;
+        for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+        __syncthreads();
+        {
+            const uint32_t pfx = sh_prefix;
+            if (p0_c <= 1024u) {
+                for (int i = tid; i < n; i += 256) {
+                    const uint32_t key = tp_key(a[i]);
+                    if ((key & 0xFFE00000u) == pfx) atomicAdd(&hist_and_sel[(key >> 10) & 0x7FFu], 1u);
+                }
+            } else {
+                for (int i = tid; i < n_round; i += 256) {
+                    const bool ok = (i < n);
+                    const uint32_t key = ok ? tp_key(a[i]) : 0u;
+                    dsa_warp_hist_add_sync(hist_and_sel, (key >> 10) & 0x7FFu, ok && ((key & 0xFFE00000u) == pfx), lane);
+                }
             }
         }
-        flush();
-    }
-    __syncthreads();
-    if (sel_n != topk || sel_over) return false;
+        __syncthreads();
+        scan_hist_2048(10);
 
-    // 3. Emit in the radix selector's layout: [key > thresh by idx asc] ++
-    //    [key == thresh by idx asc], via (group, idx) sort over the selected set.
-    const uint32_t thresh_key = (uint32_t)(thresh_f >> 32); // flip leaves the key field intact
-    for (int i = tid; i < kSelCap; i += nthreads) {
-        if (i < topk) {
-            const uint64_t p = sel[i];
-            const uint32_t gg = (tp_key(p) == thresh_key) ? 1u : 0u;
-            sel[i] = ((uint64_t)gg << 32) | tp_idx(p);
+        if (sh_chosen_c == 1u && sh_remaining == 1) {
+            const uint32_t pfx = sh_prefix;
+            for (int i = tid; i < n; i += 256) {
+                const uint32_t key = tp_key(a[i]);
+                if ((key & 0xFFFFFC00u) == pfx) sh_prefix = key;
+            }
+            __syncthreads();
         } else {
-            sel[i] = ((uint64_t)1u << 32) | 0xffffffffu;
+            const uint32_t p1_c = sh_chosen_c;
+            for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+            __syncthreads();
+            {
+                const uint32_t pfx = sh_prefix;
+                if (p1_c <= 512u) {
+                    for (int i = tid; i < n; i += 256) {
+                        const uint32_t key = tp_key(a[i]);
+                        if ((key & 0xFFFFFC00u) == pfx) atomicAdd(&hist_and_sel[key & 0x3FFu], 1u);
+                    }
+                } else {
+                    for (int i = tid; i < n_round; i += 256) {
+                        const bool ok = (i < n);
+                        const uint32_t key = ok ? tp_key(a[i]) : 0u;
+                        dsa_warp_hist_add_sync(hist_and_sel, key & 0x3FFu, ok && ((key & 0xFFFFFC00u) == pfx), lane);
+                    }
+                }
+            }
+            __syncthreads();
+            scan_hist_2048(0);
         }
     }
+
+    const uint32_t thresh = sh_prefix;
+    const int needed = sh_remaining;
+    const uint32_t eq_count = sh_chosen_c;
+    if (needed <= 0 || needed > topk) return false;
+    const int n_gt = topk - needed;
+    const bool has_ties = (eq_count > static_cast<uint32_t>(needed));
+
+    // 2. Tie-only index selection: ONLY when count(key == thresh) > needed!
+    //    Finds the `needed`-th smallest idx among key == thresh by descending radix on ~idx.
+    uint32_t thresh_idx = 0xFFFFFFFFu;
+    if (has_ties) {
+        if (tid == 0) { sh_prefix = 0u; sh_chosen_c = 0u; sh_remaining = needed; }
+        for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_round; i += 256) {
+            const bool ok = (i < n) && (tp_key(a[i]) == thresh);
+            const uint32_t inv_idx = ok ? (~tp_idx(a[i])) : 0u;
+            dsa_warp_hist_add_sync(hist_and_sel, inv_idx >> 21, ok, lane);
+        }
+        __syncthreads();
+        scan_hist_2048(21);
+
+        for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+        __syncthreads();
+        {
+            const uint32_t pfx = sh_prefix;
+            for (int i = tid; i < n_round; i += 256) {
+                const bool ok = (i < n) && (tp_key(a[i]) == thresh);
+                const uint32_t inv_idx = ok ? (~tp_idx(a[i])) : 0u;
+                dsa_warp_hist_add_sync(hist_and_sel, (inv_idx >> 10) & 0x7FFu, ok && ((inv_idx & 0xFFE00000u) == pfx), lane);
+            }
+        }
+        __syncthreads();
+        scan_hist_2048(10);
+
+        for (int i = tid; i < 2048; i += 256) hist_and_sel[i] = 0u;
+        __syncthreads();
+        {
+            const uint32_t pfx = sh_prefix;
+            for (int i = tid; i < n_round; i += 256) {
+                const bool ok = (i < n) && (tp_key(a[i]) == thresh);
+                const uint32_t inv_idx = ok ? (~tp_idx(a[i])) : 0u;
+                dsa_warp_hist_add_sync(hist_and_sel, inv_idx & 0x3FFu, ok && ((inv_idx & 0xFFFFFC00u) == pfx), lane);
+            }
+        }
+        __syncthreads();
+        scan_hist_2048(0);
+
+        // Distinct-index guard: if multiple duplicates tie at (thresh, thresh_idx), reject cleanly before writing out_row.
+        if (sh_chosen_c != static_cast<uint32_t>(sh_remaining)) return false;
+        thresh_idx = ~sh_prefix;
+    }
+
+    // 3. Compact & emit exact layout: [key > thresh ascending by idx] ++ [key == thresh ascending by idx].
+    //    Reuses hist_and_sel[2048] (now free!) as 32-bit index scratch.
+    auto next_pow2 = [](int v) -> int {
+        int p = 1;
+        while (p < v) p <<= 1;
+        return p;
+    };
+
+    if (n_gt > 0) {
+        if (tid == 0) sh_cnt = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_round; i += 256) {
+            const bool hit = (i < n) && (tp_key(a[i]) > thresh);
+            const uint32_t idx = hit ? tp_idx(a[i]) : 0u;
+            dsa_warp_append_u32_sync(hist_and_sel, sh_cnt, static_cast<uint32_t>(n_gt), idx, hit, lane);
+        }
+        __syncthreads();
+        if (n_gt == 1) {
+            if (tid == 0) out_row[0] = static_cast<int32_t>(hist_and_sel[0]);
+        } else {
+            const int n_pow2 = next_pow2(n_gt);
+            for (int i = n_gt + tid; i < n_pow2; i += 256) hist_and_sel[i] = 0xFFFFFFFFu;
+            __syncthreads();
+            bitonic_sort_u32_fast(hist_and_sel, n_pow2, tid);
+            for (int i = tid; i < n_gt; i += 256) out_row[i] = static_cast<int32_t>(hist_and_sel[i]);
+        }
+        __syncthreads();
+    }
+
+    // Emit key == thresh (guaranteed needed >= 1)
+    if (tid == 0) sh_cnt = 0u;
     __syncthreads();
-    bitonic_sort_u64(sel, kSelCap, U64Asc{}, tid, nthreads);
+    for (int i = tid; i < n_round; i += 256) {
+        const bool hit = (i < n) && (tp_key(a[i]) == thresh) && (!has_ties || (tp_idx(a[i]) <= thresh_idx));
+        const uint32_t idx = hit ? tp_idx(a[i]) : 0u;
+        dsa_warp_append_u32_sync(hist_and_sel, sh_cnt, static_cast<uint32_t>(needed), idx, hit, lane);
+    }
     __syncthreads();
-    for (int i = tid; i < topk; i += nthreads) out_row[i] = (int32_t)tp_idx(sel[i]);
+    if (needed == 1) {
+        if (tid == 0) out_row[n_gt] = static_cast<int32_t>(hist_and_sel[0]);
+    } else {
+        const int n_pow2 = next_pow2(needed);
+        for (int i = needed + tid; i < n_pow2; i += 256) hist_and_sel[i] = 0xFFFFFFFFu;
+        __syncthreads();
+        bitonic_sort_u32_fast(hist_and_sel, n_pow2, tid);
+        for (int i = tid; i < needed; i += 256) out_row[n_gt + i] = static_cast<int32_t>(hist_and_sel[i]);
+    }
     __syncthreads();
     return true;
 }
@@ -1056,27 +1323,55 @@ inline void launch_dsa_fill_float(float* p, int n, float v, cudaStream_t stream 
 }
 
 // ============================================================================
-// 4f. Fused single-read exact Top-K (candidate-cache select).
+// 4f. 8-Warp (256t) float4 2-Pass Histogram Exact Top-2048 Selector (Wave 5B!)
 //
-//     One streaming pass collects every value above a sampled floor into a compact
-//     (key, idx) cache. Exactness lemma: if the pass drops nothing (no overflow) and
-//     the cache holds >= k entries, then the true top-k is a subset of the cache --
-//     everything outside it is below the floor, which is <= the cached k-th value.
-//     Selection is then one sort of the cache under the radix selector's tie rule
-//     ("higher key wins, equal key prefers the smaller index") plus the layout sort
-//     ([key > thresh by idx asc] ++ [key == thresh by idx asc]), reproducing
-//     dsa_indexer_select_topk_kernel bit-for-bit.
-//
-//     When the lemma's conditions fail (adversarial floor, or >4096 values above it,
-//     e.g. rows with a huge tie mass at 0), the kernel falls back to the proven
-//     3-pass radix selector on the same row. Worst case equals the old cost; typical
-//     rows cost one DRAM read instead of two to three.
+//     - 23.6 KiB static SMEM -> GUARANTEED 4 CTAs/SM (1024 threads/SM) on GB10!
+//     - Zero sample bitonic sort, zero 41 KiB SMEM occupancy cliff, zero unaggregated
+//       atomic bank conflicts on ReLU-zero / tie-heavy rows!
+//     - Aligned 128-bit float4 loads (even when score_stride is not a multiple of 4!),
+//       with warp-level __match_any_sync + 4-way same-bin coalescing (128x fewer SMEM
+//       atomics on 0.0f / tie blocks!).
+//     - Pass 1: 11-bit coarse histogram (ord >> 21) -> exact p0_bin, gt0_count, rem1.
+//     - Pass 2: collects all (key >> 21) > p0_bin into s_gt_idx[0..2047] AND:
+//         * Fast path (p0_count <= 1920, >95% of rows): caches all p0_bin (key, idx)
+//           pairs in SMEM and finishes exact 21-bit selection + tie-break in SMEM via
+//           512B 128-bin (3x7-bit) single-warp-scanned radix -> STRICTLY 2 DRAM PASSES!
+//         * Overflow path (p0_count > 1920): builds 11-bit sub-histogram (bits 20..10)
+//           + tracks min/max key inside p0_bin; if min_key == max_key (ReLU-zero or
+//           all-equal tie mass), finishes with an early-exit monotonic scan (~2 passes!);
+//           otherwise refines in Pass 3 (and Pass 4 only if >1920 keys share 22 bits).
+//     - Output layout matches dsa_indexer_select_topk_kernel 100% bit-for-bit:
+//       [key > thresh ascending by idx] ++ [key == thresh (smallest needed idx) ascending].
 // ============================================================================
-constexpr int kIdxFastCacheCap = 4096;
-constexpr int kIdxFastSamples = 1024;
-constexpr int kIdxFastSampleTarget = 3000;
+__device__ __forceinline__ void dsa_warp_hist_add4_sync(
+    uint32_t* hist, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, bool valid, int lane) {
+    const bool same4 = valid && (b0 == b1) && (b0 == b2) && (b0 == b3);
+    if (__all_sync(0xFFFFFFFFu, same4)) {
+        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, b0);
+        if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
+            atomicAdd(&hist[b0], static_cast<uint32_t>(__popc(peers)) << 2);
+        }
+        return;
+    }
+    dsa_warp_hist_add_sync(hist, b0, valid, lane);
+    dsa_warp_hist_add_sync(hist, b1, valid, lane);
+    dsa_warp_hist_add_sync(hist, b2, valid, lane);
+    dsa_warp_hist_add_sync(hist, b3, valid, lane);
+}
 
-__global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
+__device__ __forceinline__ void dsa_warp_append_u64_sync(
+    uint64_t* dst, uint32_t& cnt, uint32_t cap, uint64_t val, bool valid, int lane) {
+    const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, valid);
+    if (!valid) return;
+    const int leader = __ffs(static_cast<int>(vmask)) - 1;
+    uint32_t base = 0u;
+    if (lane == leader) base = atomicAdd(&cnt, static_cast<uint32_t>(__popc(vmask)));
+    base = __shfl_sync(vmask, base, leader);
+    const uint32_t slot = base + static_cast<uint32_t>(__popc(vmask & ((1u << lane) - 1u)));
+    if (slot < cap) dst[slot] = val;
+}
+
+__global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_fast_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ topk_out,
     int32_t* __restrict__ topk_len,
@@ -1084,118 +1379,706 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
     int score_stride,
     int topk,
     int T,
-    const unsigned char* __restrict__ only_rows = nullptr) {
+    const unsigned char* __restrict__ only_rows = nullptr,
+    const unsigned int* __restrict__ any_repair = nullptr) {
 
+    if (any_repair != nullptr && *any_repair == 0u) return;
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     if (t >= T) return;
-    // One block per row: every thread in the block sees the same flag, so this early
-    // return is block-uniform and cannot skip a __syncthreads() for only part of the block.
-    if (only_rows != nullptr && !only_rows[t]) return; // repair pass: touch flagged rows only
+    if (only_rows != nullptr && !only_rows[t]) return;
 
     const int seq_len = pos_start + t + 1;
     int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
 
+    if (topk <= 0 || topk > kIdxTopkMax) {
+        if (tid == 0) topk_len[t] = 0;
+        return;
+    }
     if (seq_len <= topk) {
-        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        for (int i = tid; i < seq_len; i += 256) out_row[i] = i;
         if (tid == 0) topk_len[t] = seq_len;
         return;
     }
 
-    constexpr int kCacheCap = kIdxFastCacheCap;
-    __shared__ uint64_t cand[kCacheCap]; // (ordered_key, idx); reused as s_keys[8192] in fallback
-    __shared__ uint32_t hist[2048];
-    __shared__ uint32_t warp_sums[8];
-    __shared__ int warp_cnt[2][8];
-    __shared__ int cand_n, overflow;
-    __shared__ uint32_t floor_key;
-
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const float* srow = scores + static_cast<size_t>(t) * score_stride;
 
-    // ---- Sample to place the cache floor at roughly the target-quantile: the
-    //      cached volume then brackets the top-k mass with slack in both directions.
-    {
-        constexpr int kSamples = kIdxFastSamples;
-        const int stride = max(1, seq_len / kSamples);
-        for (int i = tid; i < kSamples; i += blockDim.x) {
-            const int s = min(seq_len - 1, i * stride);
-            cand[i] = tp_pack(float_to_ordered_u32(srow[s]), 0u);
+    // 16-byte alignment split: guarantees aligned float4 loads even when score_stride % 4 != 0!
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(srow);
+    const int head_n = min(seq_len, static_cast<int>(((16u - (addr & 15u)) & 15u) >> 2));
+    const int body_f4 = (seq_len - head_n) >> 2;
+    const int body_f4_round = (body_f4 + 255) & ~255;
+    const int tail_start = head_n + (body_f4 << 2);
+    const float4* srow_f4 = reinterpret_cast<const float4*>(srow + head_n);
+
+    // 23.6 KiB static SMEM -> 4 CTAs/SM on GB10 (1024 threads/SM)!
+    //   s_pool[0..2047]    : Pass 1 hist[2048]; Pass 2+ s_gt_idx[2048] (8 KiB)
+    //   s_pool[2048..5887] : Pass 2+ uint64_t s_p0[1920] (15 KiB) OR overflow sub_hist[2048] (8 KiB)
+    //   s_h128[128]        : 512 B 7-bit radix histogram for in-SMEM s_p0 selection
+    constexpr uint32_t kP0Cap = 1920u;
+    __shared__ alignas(16) uint32_t s_pool[2048 + kP0Cap * 2];
+    __shared__ alignas(16) uint32_t s_h128[128];
+    __shared__ uint32_t s_warp_cnt[2][8];
+    __shared__ uint32_t sh_chosen_bin;
+    __shared__ uint32_t sh_chosen_cnt;
+    __shared__ uint32_t sh_gt_add;
+    __shared__ uint32_t sh_cnt0;
+    __shared__ uint32_t sh_cnt1;
+    __shared__ uint32_t sh_min_k;
+    __shared__ uint32_t sh_max_k;
+    __shared__ uint32_t sh_pfx;
+    __shared__ int sh_rem;
+
+    auto next_pow2 = [](int v) -> int {
+        int p = 1;
+        while (p < v) p <<= 1;
+        return p;
+    };
+
+    // Parallel 8-warp descending prefix scan of a 2048-bin histogram.
+    auto scan_hist_2048_desc = [&](const uint32_t* hist, int rem_in) {
+        const int b_hi = 2047 - tid * 8;
+        uint32_t local_sum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) local_sum += hist[b_hi - i];
+
+        uint32_t w_incl = local_sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_cnt[0][warp] = w_incl;
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_cnt[0][w];
+                s_warp_cnt[0][w] = run;
+                run += v;
+            }
         }
         __syncthreads();
-        // Descending sort of the samples (pair-idx 0).
-        bitonic_sort_u64(cand, kSamples, TpDesc{}, tid, blockDim.x);
-        __syncthreads();
-        const int want = min(kSamples - 1,
-                             (int)((int64_t)kSamples * kIdxFastSampleTarget / max(1, seq_len)));
-        if (tid == 0) floor_key = tp_key(cand[want]);
-        __syncthreads();
-    }
 
-    // ---- Pass 0: one DRAM read -> candidate cache (batched appends: one atomic
-    //      per 8 survivors instead of one per survivor).
-    if (tid == 0) { cand_n = 0; overflow = 0; }
-    __syncthreads();
-    {
-        const int n_f4 = seq_len >> 2;
-        const bool f4_aligned = ((reinterpret_cast<uintptr_t>(srow) & 15u) == 0u);
-        const float4* srow_f4 = reinterpret_cast<const float4*>(srow);
-        uint64_t buf[8];
-        int nb = 0;
-        auto flush = [&]() {
-            if (nb == 0) return;
-            const int base = atomicAdd(&cand_n, nb);
-            for (int i = 0; i < nb; ++i) {
-                if (base + i < kCacheCap) cand[base + i] = buf[i];
-                else atomicMax(&overflow, 1);
+        const uint32_t my_end = s_warp_cnt[0][warp] + w_incl;
+        const uint32_t my_beg = my_end - local_sum;
+        const uint32_t rem_u = static_cast<uint32_t>(rem_in);
+        if (my_beg < rem_u && rem_u <= my_end) {
+            uint32_t rem_cur = rem_u - my_beg;
+            int chosen = b_hi;
+            uint32_t chosen_c = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = hist[b_hi - i];
+                if (rem_cur <= c) {
+                    chosen = b_hi - i;
+                    chosen_c = c;
+                    break;
+                }
+                rem_cur -= c;
             }
-            nb = 0;
-        };
-        auto proc = [&](float v, int s) {
-            const uint32_t key = float_to_ordered_u32(v);
-            if (key >= floor_key) {
-                buf[nb++] = tp_pack(key, static_cast<uint32_t>(s));
-                if (nb == 8) flush();
-            }
-        };
-        if (f4_aligned) {
-            for (int i = tid; i < n_f4; i += blockDim.x) {
-                const float4 fv = ld_nc_f4(srow_f4 + i);
-                const int s0 = i << 2;
-                proc(fv.x, s0); proc(fv.y, s0 + 1); proc(fv.z, s0 + 2); proc(fv.w, s0 + 3);
-            }
-        } else {
-            for (int i = tid; i < n_f4 * 4; i += blockDim.x) proc(srow[i], i);
+            sh_chosen_bin = static_cast<uint32_t>(chosen);
+            sh_chosen_cnt = chosen_c;
+            sh_gt_add = rem_u - rem_cur;
+            sh_rem = static_cast<int>(rem_cur);
         }
-        const int rem_s = (n_f4 << 2) + tid;
-        if (rem_s < seq_len) proc(srow[rem_s], rem_s);
-        flush();
-    }
-    __syncthreads();
+        __syncthreads();
+    };
 
-    // ---- Exactness lemma: no drops and >= k cached => top-k is inside the cache.
-    const int cn = min(cand_n, kCacheCap);
-    const bool fast = (overflow == 0) && (cand_n >= topk) && (cn >= topk);
+    // Single-warp (4 bins/lane) descending prefix scan of s_h128[128].
+    auto scan_hist_128_desc = [&](int shift) {
+        if (tid < 32) {
+            const int b_hi = 127 - tid * 4;
+            const uint32_t local_sum = s_h128[b_hi] + s_h128[b_hi - 1] + s_h128[b_hi - 2] + s_h128[b_hi - 3];
+            uint32_t w_incl = local_sum;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+                if (tid >= off) w_incl += up;
+            }
+            const uint32_t my_beg = w_incl - local_sum;
+            const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            if (my_beg < rem_u && rem_u <= w_incl) {
+                uint32_t rem_cur = rem_u - my_beg;
+                int chosen = b_hi;
+                uint32_t chosen_c = 0u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t c = s_h128[b_hi - i];
+                    if (rem_cur <= c) {
+                        chosen = b_hi - i;
+                        chosen_c = c;
+                        break;
+                    }
+                    rem_cur -= c;
+                }
+                sh_rem = static_cast<int>(rem_cur);
+                sh_pfx |= (static_cast<uint32_t>(chosen) << shift);
+                sh_chosen_cnt = chosen_c;
+            }
+        }
+        __syncthreads();
+    };
 
-    if (fast) {
-        // Exact top-k of the cache under (key desc, idx asc) + radix layout.
-        __shared__ uint32_t rhist[256];
-        __shared__ uint64_t sel[kIdxTopkMax];
-        if (select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel)) {
-            if (tid == 0) topk_len[t] = topk;
+    // Sort s_pool[0..n-1] ascending and write to dst[0..n-1].
+    auto sort_and_store_u32 = [&](uint32_t* buf, int n, int32_t* dst) {
+        if (n <= 0) return;
+        if (n == 1) {
+            if (tid == 0) dst[0] = static_cast<int32_t>(buf[0]);
+            __syncthreads();
             return;
         }
-        // Non-distinct cache (should be impossible): use the proven row selector.
+        const int n_pow2 = next_pow2(n);
+        for (int i = n + tid; i < n_pow2; i += 256) buf[i] = 0xFFFFFFFFu;
+        __syncthreads();
+        bitonic_sort_u32_fast(buf, n_pow2, tid);
+        for (int i = tid; i < n; i += 256) dst[i] = static_cast<int32_t>(buf[i]);
+        __syncthreads();
+    };
+
+    // Monotonic early-exit emission of first `needed` indices with key == thresh into out_row[n_gt..].
+    auto emit_eq_monotonic = [&](uint32_t thresh, int n_gt, int needed) {
+        int emitted = 0;
+        for (int s = 0; s < head_n && emitted < needed; ++s) {
+            if (float_to_ordered_u32(srow[s]) == thresh) {
+                if (tid == 0) out_row[n_gt + emitted] = s;
+                ++emitted;
+            }
+        }
+        int buf = 0;
+        for (int base = 0; head_n + base < seq_len && emitted < needed; base += 1024) {
+            const int s0 = head_n + base + (tid << 2);
+            uint32_t m4 = 0u;
+            if (s0 + 3 < seq_len) {
+                const float4 fv = ld_nc_f4(srow_f4 + ((base >> 2) + tid));
+                if (float_to_ordered_u32(fv.x) == thresh) m4 |= 1u;
+                if (float_to_ordered_u32(fv.y) == thresh) m4 |= 2u;
+                if (float_to_ordered_u32(fv.z) == thresh) m4 |= 4u;
+                if (float_to_ordered_u32(fv.w) == thresh) m4 |= 8u;
+            } else {
+                for (int q = 0; q < 4 && (s0 + q) < seq_len; ++q) {
+                    if (float_to_ordered_u32(srow[s0 + q]) == thresh) m4 |= (1u << q);
+                }
+            }
+            const int c = __popc(m4);
+            int w_incl = c;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+                if (lane >= off) w_incl += up;
+            }
+            const int lane_off = w_incl - c;
+            if (lane == 31) s_warp_cnt[buf][warp] = static_cast<uint32_t>(w_incl);
+            __syncthreads();
+
+            int warp_off = 0, tot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int wc = static_cast<int>(s_warp_cnt[buf][w]);
+                if (w < warp) warp_off += wc;
+                tot += wc;
+            }
+            if (m4 != 0u) {
+                int out_idx = emitted + warp_off + lane_off;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if ((m4 >> q) & 1u) {
+                        if (out_idx < needed) out_row[n_gt + out_idx] = s0 + q;
+                        ++out_idx;
+                    }
+                }
+            }
+            emitted += tot;
+            buf ^= 1;
+        }
+    };
+
+    // Finish selection 100% in SMEM when all pivot-bucket (key, idx) pairs are cached in s_p0[0..n_p-1]
+    // and all strictly-greater indices from outer bins are in s_pool[0..cur_gt-1].
+    auto finish_p_bucket_in_smem = [&](uint32_t cur_gt, uint32_t n_p, int rem_in) {
+        const uint64_t* s_p0 = reinterpret_cast<const uint64_t*>(s_pool + 2048);
+        const int n_p_i = static_cast<int>(n_p);
+        const int n_p_round = (n_p_i + 255) & ~255;
+
+        if (n_p == 1u) {
+            if (tid == 0) {
+                sh_pfx = tp_key(s_p0[0]);
+                sh_chosen_cnt = 1u;
+                sh_rem = 1;
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0) {
+                sh_pfx = tp_key(s_p0[0]) & 0xFFE00000u;
+                sh_chosen_cnt = n_p;
+                sh_rem = rem_in;
+            }
+            __syncthreads();
+
+            constexpr int kShifts[3] = {14, 7, 0};
+            constexpr uint32_t kMasks[3] = {0xFFE00000u, 0xFFFFC000u, 0xFFFFFF80u};
+#pragma unroll
+            for (int pass = 0; pass < 3; ++pass) {
+                if (sh_chosen_cnt == 1u && sh_rem == 1) {
+                    const uint32_t pfx = sh_pfx;
+                    for (int i = tid; i < n_p_i; i += 256) {
+                        const uint32_t key = tp_key(s_p0[i]);
+                        if ((key & kMasks[pass]) == pfx) sh_pfx = key;
+                    }
+                    __syncthreads();
+                    break;
+                }
+                if (tid < 128) s_h128[tid] = 0u;
+                __syncthreads();
+                const uint32_t pfx = sh_pfx;
+                for (int i = tid; i < n_p_round; i += 256) {
+                    const bool ok = (i < n_p_i) && ((tp_key(s_p0[i]) & kMasks[pass]) == pfx);
+                    const uint32_t bin = ok ? ((tp_key(s_p0[i]) >> kShifts[pass]) & 0x7Fu) : 0u;
+                    dsa_warp_hist_add_sync(s_h128, bin, ok, lane);
+                }
+                __syncthreads();
+                scan_hist_128_desc(kShifts[pass]);
+            }
+        }
+
+        const uint32_t thresh = sh_pfx;
+        const int needed = sh_rem;
+        const uint32_t eq_count = sh_chosen_cnt;
+        const int n_gt = topk - needed;
+        const bool has_ties = (eq_count > static_cast<uint32_t>(needed));
+
+        // Optional tie-only index selection (descending ~idx -> smallest `needed` indices win).
+        uint32_t thresh_idx = 0xFFFFFFFFu;
+        if (has_ties) {
+            const bool fit21 = (seq_len <= (1 << 21));
+            if (tid == 0) {
+                sh_pfx = fit21 ? 0xFFE00000u : 0u;
+                sh_chosen_cnt = eq_count;
+                sh_rem = needed;
+            }
+            __syncthreads();
+
+            auto idx_radix_pass = [&](int shift, uint32_t pfx_mask, uint32_t bin_mask) {
+                if (tid < 128) s_h128[tid] = 0u;
+                __syncthreads();
+                const uint32_t pfx = sh_pfx;
+                for (int i = tid; i < n_p_round; i += 256) {
+                    const bool is_eq = (i < n_p_i) && (tp_key(s_p0[i]) == thresh);
+                    const uint32_t inv_idx = is_eq ? (~tp_idx(s_p0[i])) : 0u;
+                    const bool ok = is_eq && ((inv_idx & pfx_mask) == pfx);
+                    dsa_warp_hist_add_sync(s_h128, (inv_idx >> shift) & bin_mask, ok, lane);
+                }
+                __syncthreads();
+                scan_hist_128_desc(shift);
+            };
+
+            if (!fit21) {
+                idx_radix_pass(28, 0u, 0xFu);
+                idx_radix_pass(21, 0xF0000000u, 0x7Fu);
+            }
+            idx_radix_pass(14, 0xFFE00000u, 0x7Fu);
+            idx_radix_pass(7,  0xFFFFC000u, 0x7Fu);
+            idx_radix_pass(0,  0xFFFFFF80u, 0x7Fu);
+            thresh_idx = ~sh_pfx;
+        }
+
+        // 1) Append p-bucket keys > thresh onto s_pool[0..cur_gt-1], sort ascending -> out_row[0..n_gt-1].
+        if (n_gt > 0) {
+            if (static_cast<int>(cur_gt) < n_gt) {
+                if (tid == 0) sh_cnt0 = cur_gt;
+                __syncthreads();
+                for (int i = tid; i < n_p_round; i += 256) {
+                    const bool hit = (i < n_p_i) && (tp_key(s_p0[i]) > thresh);
+                    const uint32_t idx = hit ? tp_idx(s_p0[i]) : 0u;
+                    dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(n_gt), idx, hit, lane);
+                }
+                __syncthreads();
+            }
+            sort_and_store_u32(s_pool, n_gt, out_row);
+        }
+
+        // 2) s_pool[0..2047] is now free (disjoint from s_p0 at s_pool[2048..]): collect & sort key == thresh!
+        if (tid == 0) sh_cnt0 = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_p_round; i += 256) {
+            const bool hit = (i < n_p_i) && (tp_key(s_p0[i]) == thresh) &&
+                             (!has_ties || (tp_idx(s_p0[i]) <= thresh_idx));
+            const uint32_t idx = hit ? tp_idx(s_p0[i]) : 0u;
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(needed), idx, hit, lane);
+        }
+        __syncthreads();
+        sort_and_store_u32(s_pool, needed, out_row + n_gt);
+    };
+
+    // =========================================================================
+    // PASS 1: Aligned float4 scan -> 11-bit coarse histogram in s_pool[0..2047]
+    //   Wave 7A: Eliminate 4x __match_any_sync overhead on normal distributions!
+    //   Track hot +0.0f bin (1024u) in a per-thread register (1 warp-reduce at end),
+    //   keep 128x all-equal warp shortcut, and use fast plain SMEM atomicAdd otherwise.
+    // =========================================================================
+    for (int i = tid; i < 2048; i += 256) s_pool[i] = 0u;
+    __syncthreads();
+
+    uint32_t zero_bin_cnt = 0u;
+    if (tid < head_n) {
+        const uint32_t b = float_to_ordered_u32(srow[tid]) >> 21;
+        if (b == 1024u) ++zero_bin_cnt;
+        else atomicAdd(&s_pool[b], 1u);
+    }
+    for (int i = tid; i < body_f4_round; i += 256) {
+        const bool ok = (i < body_f4);
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+        if (ok) {
+            const float4 fv = ld_nc_f4(srow_f4 + i);
+            b0 = float_to_ordered_u32(fv.x) >> 21;
+            b1 = float_to_ordered_u32(fv.y) >> 21;
+            b2 = float_to_ordered_u32(fv.z) >> 21;
+            b3 = float_to_ordered_u32(fv.w) >> 21;
+        }
+        const bool same4 = ok && (b0 == b1) && (b0 == b2) && (b0 == b3);
+        if (__all_sync(0xFFFFFFFFu, same4)) {
+            const uint32_t b_ref = __shfl_sync(0xFFFFFFFFu, b0, 0);
+            if (__all_sync(0xFFFFFFFFu, b0 == b_ref)) {
+                if (lane == 0) {
+                    if (b_ref == 1024u) zero_bin_cnt += 128u;
+                    else atomicAdd(&s_pool[b_ref], 128u);
+                }
+            } else {
+                if (b0 == 1024u) zero_bin_cnt += 4u;
+                else atomicAdd(&s_pool[b0], 4u);
+            }
+        } else if (ok) {
+            if (b0 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b0], 1u);
+            if (b1 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b1], 1u);
+            if (b2 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b2], 1u);
+            if (b3 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b3], 1u);
+        }
+    }
+    if (tail_start + tid < seq_len) {
+        const uint32_t b = float_to_ordered_u32(srow[tail_start + tid]) >> 21;
+        if (b == 1024u) ++zero_bin_cnt;
+        else atomicAdd(&s_pool[b], 1u);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        zero_bin_cnt += __shfl_xor_sync(0xFFFFFFFFu, zero_bin_cnt, off);
+    }
+    if (lane == 0 && zero_bin_cnt != 0u) atomicAdd(&s_pool[1024u], zero_bin_cnt);
+    __syncthreads();
+
+    scan_hist_2048_desc(s_pool, topk);
+    const uint32_t p0_bin = sh_chosen_bin;
+    const uint32_t p0_count = sh_chosen_cnt;
+    const uint32_t gt0_count = sh_gt_add;
+    const int rem1 = sh_rem;
+    const uint32_t p0_pfx = p0_bin << 21;
+
+    // =========================================================================
+    // PASS 2A (FAST PATH, >95% of rows): p0_count <= kP0Cap (1920)
+    //   1 coalesced float4 scan collects gt0 indices + all p0 (key, idx) pairs
+    //   -> finishes 100% in SMEM (STRICTLY 2 DRAM PASSES TOTAL!)
+    //   Wave 7A: __any_sync warp-level gating skips 8x ballot/append on ~85%+ of chunks!
+    // =========================================================================
+    if (p0_count <= kP0Cap) {
+        uint64_t* s_p0 = reinterpret_cast<uint64_t*>(s_pool + 2048);
+        if (tid == 0) { sh_cnt0 = 0u; sh_cnt1 = 0u; }
+        __syncthreads();
+
+        auto proc_scalar_2a = [&](int s) {
+            const uint32_t k = float_to_ordered_u32(srow[s]);
+            const uint32_t b = k >> 21;
+            if (b > p0_bin) {
+                const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                if (sl < gt0_count) s_pool[sl] = static_cast<uint32_t>(s);
+            } else if (b == p0_bin) {
+                const uint32_t sl = atomicAdd(&sh_cnt1, 1u);
+                if (sl < kP0Cap) s_p0[sl] = tp_pack(k, static_cast<uint32_t>(s));
+            }
+        };
+
+        if (tid < head_n) proc_scalar_2a(tid);
+        for (int i = tid; i < body_f4_round; i += 256) {
+            const bool ok = (i < body_f4);
+            uint32_t ks[4] = {0u, 0u, 0u, 0u};
+            bool any_gt = false;
+            bool any_eq = false;
+            if (ok) {
+                const float4 fv = ld_nc_f4(srow_f4 + i);
+                ks[0] = float_to_ordered_u32(fv.x);
+                ks[1] = float_to_ordered_u32(fv.y);
+                ks[2] = float_to_ordered_u32(fv.z);
+                ks[3] = float_to_ordered_u32(fv.w);
+                const uint32_t b0 = ks[0] >> 21, b1 = ks[1] >> 21, b2 = ks[2] >> 21, b3 = ks[3] >> 21;
+                any_gt = (b0 > p0_bin) || (b1 > p0_bin) || (b2 > p0_bin) || (b3 > p0_bin);
+                any_eq = (b0 == p0_bin) || (b1 == p0_bin) || (b2 == p0_bin) || (b3 == p0_bin);
+            }
+            const uint32_t s0 = static_cast<uint32_t>(head_n + (i << 2));
+            if (__any_sync(0xFFFFFFFFu, any_gt)) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, s0 + q, ok && ((ks[q] >> 21) > p0_bin), lane);
+                }
+            }
+            if (__any_sync(0xFFFFFFFFu, any_eq)) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, tp_pack(ks[q], s0 + q), ok && ((ks[q] >> 21) == p0_bin), lane);
+                }
+            }
+        }
+        if (tail_start + tid < seq_len) proc_scalar_2a(tail_start + tid);
+        __syncthreads();
+
+        finish_p_bucket_in_smem(gt0_count, p0_count, rem1);
+        if (tid == 0) topk_len[t] = topk;
+        return;
     }
 
-    // ---- Fallback: proven 3-pass radix select over the full row (cand -> s_keys).
-    // NOTE: the impl communicates these across threads -- they must be __shared__, exactly
-    // as dsa_indexer_select_topk_kernel declares them (thread-locals make it racy).
-    __shared__ uint32_t sh_prefix_val, sh_p0_count, sh_cand_cnt;
-    __shared__ int sh_remaining;
-    dsa_select_topk_impl<false, 8192>(
-        srow, out_row, seq_len, topk, pos_start, 0u,
-        reinterpret_cast<uint32_t*>(cand), hist, warp_sums, warp_cnt,
-        sh_prefix_val, sh_p0_count, sh_cand_cnt, sh_remaining);
+    // =========================================================================
+    // PASS 2B (OVERFLOW PATH): p0_count > kP0Cap (tie-heavy / ReLU-zero / dense bin)
+    //   1 coalesced float4 scan collects gt0 indices into s_pool[0..2047], builds
+    //   11-bit sub-hist (bits 20..10) in s_pool[2048..4095], and tracks min/max key
+    //   in p0_bin. If min_key == max_key (all ties!), finishes via early-exit scan!
+    // =========================================================================
+    uint32_t* s_sub_hist = s_pool + 2048;
+    for (int i = tid; i < 2048; i += 256) s_sub_hist[i] = 0u;
+    if (tid == 0) {
+        sh_cnt0 = 0u;
+        sh_min_k = 0xFFFFFFFFu;
+        sh_max_k = 0u;
+    }
+    __syncthreads();
+
+    uint32_t th_min = 0xFFFFFFFFu;
+    uint32_t th_max = 0u;
+
+    auto proc_scalar_2b = [&](int s) {
+        const uint32_t k = float_to_ordered_u32(srow[s]);
+        const uint32_t b = k >> 21;
+        if (b > p0_bin) {
+            const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+            if (sl < gt0_count) s_pool[sl] = static_cast<uint32_t>(s);
+        } else if (b == p0_bin) {
+            th_min = min(th_min, k);
+            th_max = max(th_max, k);
+            atomicAdd(&s_sub_hist[(k >> 10) & 0x7FFu], 1u);
+        }
+    };
+
+    if (tid < head_n) proc_scalar_2b(tid);
+    for (int i = tid; i < body_f4_round; i += 256) {
+        const bool ok = (i < body_f4);
+        uint32_t ks[4] = {0u, 0u, 0u, 0u};
+        uint32_t sb[4] = {0u, 0u, 0u, 0u};
+        bool is_p0[4] = {false, false, false, false};
+        if (ok) {
+            const float4 fv = ld_nc_f4(srow_f4 + i);
+            ks[0] = float_to_ordered_u32(fv.x);
+            ks[1] = float_to_ordered_u32(fv.y);
+            ks[2] = float_to_ordered_u32(fv.z);
+            ks[3] = float_to_ordered_u32(fv.w);
+        }
+        const uint32_t s0 = static_cast<uint32_t>(head_n + (i << 2));
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t b = ks[q] >> 21;
+            const bool is_gt = ok && (b > p0_bin);
+            is_p0[q] = ok && (b == p0_bin);
+            if (is_p0[q]) {
+                th_min = min(th_min, ks[q]);
+                th_max = max(th_max, ks[q]);
+                sb[q] = (ks[q] >> 10) & 0x7FFu;
+            }
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, s0 + q, is_gt, lane);
+        }
+        // Anti-contention 4-same shortcut (128x fewer atomics on all-0.0f / all-equal warps!).
+        const bool all_p0_same = is_p0[0] && is_p0[1] && is_p0[2] && is_p0[3] &&
+                                 (sb[0] == sb[1]) && (sb[0] == sb[2]) && (sb[0] == sb[3]);
+        if (__all_sync(0xFFFFFFFFu, all_p0_same)) {
+            const uint32_t peers = __match_any_sync(0xFFFFFFFFu, sb[0]);
+            if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
+                atomicAdd(&s_sub_hist[sb[0]], static_cast<uint32_t>(__popc(peers)) << 2);
+            }
+        } else {
+            dsa_warp_hist_add_sync(s_sub_hist, sb[0], is_p0[0], lane);
+            dsa_warp_hist_add_sync(s_sub_hist, sb[1], is_p0[1], lane);
+            dsa_warp_hist_add_sync(s_sub_hist, sb[2], is_p0[2], lane);
+            dsa_warp_hist_add_sync(s_sub_hist, sb[3], is_p0[3], lane);
+        }
+    }
+    if (tail_start + tid < seq_len) proc_scalar_2b(tail_start + tid);
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        th_min = min(th_min, __shfl_xor_sync(0xFFFFFFFFu, th_min, off));
+        th_max = max(th_max, __shfl_xor_sync(0xFFFFFFFFu, th_max, off));
+    }
+    if (lane == 0) {
+        if (th_min != 0xFFFFFFFFu) atomicMin(&sh_min_k, th_min);
+        if (th_max != 0u)          atomicMax(&sh_max_k, th_max);
+    }
+    __syncthreads();
+
+    // Fast tie-mass exit: all p0_bin keys are identical (e.g. 0.0f or 1.0f)!
+    if (sh_min_k == sh_max_k) {
+        const uint32_t thresh = sh_min_k;
+        const int n_gt = static_cast<int>(gt0_count);
+        sort_and_store_u32(s_pool, n_gt, out_row);
+        emit_eq_monotonic(thresh, n_gt, rem1);
+        if (tid == 0) topk_len[t] = topk;
+        return;
+    }
+
+    // Refine using the 11-bit sub-histogram already computed in Pass 2B!
+    scan_hist_2048_desc(s_sub_hist, rem1);
+    const uint32_t p1_bin = sh_chosen_bin;
+    const uint32_t p1_count = sh_chosen_cnt;
+    const uint32_t gt1_total = gt0_count + sh_gt_add;
+    const int rem2 = sh_rem;
+    const uint32_t p1_pfx = p0_pfx | (p1_bin << 10);
+
+    // =========================================================================
+    // PASS 3: Collect (p0_bin, sub > p1_bin) into s_pool[gt0_count..gt1_total-1]
+    //   and either cache all p1_pfx (key, idx) pairs into s_p0 (if <= kP0Cap)
+    //   or build the final 10-bit histogram in s_sub_hist[0..1023].
+    // =========================================================================
+    if (p1_count <= kP0Cap) {
+        uint64_t* s_p0 = reinterpret_cast<uint64_t*>(s_pool + 2048);
+        if (tid == 0) { sh_cnt0 = gt0_count; sh_cnt1 = 0u; }
+        __syncthreads();
+
+        auto proc_scalar_3a = [&](int s) {
+            const uint32_t k = float_to_ordered_u32(srow[s]);
+            if ((k & 0xFFE00000u) == p0_pfx) {
+                const uint32_t sb = (k >> 10) & 0x7FFu;
+                if (sb > p1_bin) {
+                    const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                    if (sl < gt1_total) s_pool[sl] = static_cast<uint32_t>(s);
+                } else if (sb == p1_bin) {
+                    const uint32_t sl = atomicAdd(&sh_cnt1, 1u);
+                    if (sl < kP0Cap) s_p0[sl] = tp_pack(k, static_cast<uint32_t>(s));
+                }
+            }
+        };
+
+        if (tid < head_n) proc_scalar_3a(tid);
+        for (int i = tid; i < body_f4_round; i += 256) {
+            const bool ok = (i < body_f4);
+            uint32_t ks[4] = {0u, 0u, 0u, 0u};
+            if (ok) {
+                const float4 fv = ld_nc_f4(srow_f4 + i);
+                ks[0] = float_to_ordered_u32(fv.x);
+                ks[1] = float_to_ordered_u32(fv.y);
+                ks[2] = float_to_ordered_u32(fv.z);
+                ks[3] = float_to_ordered_u32(fv.w);
+            }
+            const uint32_t s0 = static_cast<uint32_t>(head_n + (i << 2));
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool in_p0 = ok && ((ks[q] & 0xFFE00000u) == p0_pfx);
+                const uint32_t sb = (ks[q] >> 10) & 0x7FFu;
+                dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt1_total, s0 + q, in_p0 && (sb > p1_bin), lane);
+                dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, tp_pack(ks[q], s0 + q), in_p0 && (sb == p1_bin), lane);
+            }
+        }
+        if (tail_start + tid < seq_len) proc_scalar_3a(tail_start + tid);
+        __syncthreads();
+
+        finish_p_bucket_in_smem(gt1_total, p1_count, rem2);
+        if (tid == 0) topk_len[t] = topk;
+        return;
+    }
+
+    // Extreme overflow (>1920 elements in the exact same 22-bit bin): final 10-bit histogram!
+    for (int i = tid; i < 2048; i += 256) s_sub_hist[i] = 0u;
+    if (tid == 0) sh_cnt0 = gt0_count;
+    __syncthreads();
+
+    auto proc_scalar_3b = [&](int s) {
+        const uint32_t k = float_to_ordered_u32(srow[s]);
+        if ((k & 0xFFE00000u) == p0_pfx) {
+            const uint32_t sb = (k >> 10) & 0x7FFu;
+            if (sb > p1_bin) {
+                const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                if (sl < gt1_total) s_pool[sl] = static_cast<uint32_t>(s);
+            } else if (sb == p1_bin) {
+                atomicAdd(&s_sub_hist[k & 0x3FFu], 1u);
+            }
+        }
+    };
+
+    if (tid < head_n) proc_scalar_3b(tid);
+    for (int i = tid; i < body_f4_round; i += 256) {
+        const bool ok = (i < body_f4);
+        uint32_t ks[4] = {0u, 0u, 0u, 0u};
+        if (ok) {
+            const float4 fv = ld_nc_f4(srow_f4 + i);
+            ks[0] = float_to_ordered_u32(fv.x);
+            ks[1] = float_to_ordered_u32(fv.y);
+            ks[2] = float_to_ordered_u32(fv.z);
+            ks[3] = float_to_ordered_u32(fv.w);
+        }
+        const uint32_t s0 = static_cast<uint32_t>(head_n + (i << 2));
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const bool in_p0 = ok && ((ks[q] & 0xFFE00000u) == p0_pfx);
+            const uint32_t sb = (ks[q] >> 10) & 0x7FFu;
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt1_total, s0 + q, in_p0 && (sb > p1_bin), lane);
+            dsa_warp_hist_add_sync(s_sub_hist, ks[q] & 0x3FFu, in_p0 && (sb == p1_bin), lane);
+        }
+    }
+    if (tail_start + tid < seq_len) proc_scalar_3b(tail_start + tid);
+    __syncthreads();
+
+    scan_hist_2048_desc(s_sub_hist, rem2);
+    const uint32_t thresh = p1_pfx | sh_chosen_bin;
+    const uint32_t gt2_add = sh_gt_add;
+    const int needed = sh_rem;
+    const int n_gt = static_cast<int>(gt1_total + gt2_add);
+
+    if (gt2_add > 0u) {
+        if (tid == 0) sh_cnt0 = gt1_total;
+        __syncthreads();
+        if (tid < head_n) {
+            const uint32_t k = float_to_ordered_u32(srow[tid]);
+            if ((k & 0xFFFFFC00u) == p1_pfx && k > thresh) {
+                const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                if (sl < static_cast<uint32_t>(n_gt)) s_pool[sl] = static_cast<uint32_t>(tid);
+            }
+        }
+        for (int i = tid; i < body_f4_round; i += 256) {
+            const bool ok = (i < body_f4);
+            uint32_t ks[4] = {0u, 0u, 0u, 0u};
+            if (ok) {
+                const float4 fv = ld_nc_f4(srow_f4 + i);
+                ks[0] = float_to_ordered_u32(fv.x);
+                ks[1] = float_to_ordered_u32(fv.y);
+                ks[2] = float_to_ordered_u32(fv.z);
+                ks[3] = float_to_ordered_u32(fv.w);
+            }
+            const uint32_t s0 = static_cast<uint32_t>(head_n + (i << 2));
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool hit = ok && ((ks[q] & 0xFFFFFC00u) == p1_pfx) && (ks[q] > thresh);
+                dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(n_gt), s0 + q, hit, lane);
+            }
+        }
+        if (tail_start + tid < seq_len) {
+            const uint32_t k = float_to_ordered_u32(srow[tail_start + tid]);
+            if ((k & 0xFFFFFC00u) == p1_pfx && k > thresh) {
+                const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                if (sl < static_cast<uint32_t>(n_gt)) s_pool[sl] = static_cast<uint32_t>(tail_start + tid);
+            }
+        }
+        __syncthreads();
+    }
+
+    sort_and_store_u32(s_pool, n_gt, out_row);
+    emit_eq_monotonic(thresh, n_gt, needed);
     if (tid == 0) topk_len[t] = topk;
 }
 
@@ -1218,7 +2101,7 @@ constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap f
 // kernel is templated on the shared copy capacity (4096 or 8192 entries); the launcher
 // picks the smallest variant that covers cand_stride and certifies against cand_stride.
 
-__global__ void dsa_indexer_pilot_thresh_kernel(
+__global__ void __launch_bounds__(256, 4) dsa_indexer_pilot_thresh_kernel(
     const float* __restrict__ pilot,   // [T, pilot_stride]
     int pilot_stride,
     int S, int sample_step,
@@ -1245,49 +2128,82 @@ __global__ void dsa_indexer_pilot_thresh_kernel(
     if (rank_r < 1) rank_r = 1;
     if (rank_r > s_valid) rank_r = s_valid;
 
-    __shared__ uint32_t hist[256];
+    // Wave 7A: Load pilot row ONCE into SMEM (<= 16 KiB, 4 CTAs/SM!) + parallel 1-warp 256-bin scan!
+    constexpr int kPilotSmemCap = 4096;
+    __shared__ alignas(16) uint32_t s_ord[kPilotSmemCap];
+    __shared__ alignas(16) uint32_t hist[256];
     __shared__ uint32_t prefix_bits;
     __shared__ uint32_t remaining_k;
+
+    const bool use_smem = (s_valid <= kPilotSmemCap);
+    const float* prow = pilot + static_cast<size_t>(q) * pilot_stride;
+    if (use_smem) {
+        for (int m = tid; m < s_valid; m += 256) {
+            s_ord[m] = float_to_ordered_u32(prow[m]);
+        }
+    }
     if (tid == 0) { prefix_bits = 0u; remaining_k = (uint32_t)rank_r; }
     __syncthreads();
 
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0u;
+        hist[tid] = 0u;
         __syncthreads();
         const uint32_t pfx = prefix_bits;
         const uint32_t pfx_mask = (shift == 24) ? 0u : (~((1u << (shift + 8)) - 1u));
-        for (int m = tid; m < S; m += blockDim.x) {
-            const bool valid = (m * sample_step <= pos_start + q);
-            const uint32_t ord = valid ? float_to_ordered_u32(pilot[(size_t)q * pilot_stride + m]) : 0u;
-            const bool match = valid && ((ord & pfx_mask) == pfx);
-            if (match) atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
+        for (int m = tid; m < s_valid; m += 256) {
+            const uint32_t ord = use_smem ? s_ord[m] : float_to_ordered_u32(prow[m]);
+            if ((ord & pfx_mask) == pfx) atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
-        if (tid == 0) {
-            uint32_t rem = remaining_k;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                uint32_t c = hist[b];
-                if (c >= rem) { chosen = (uint32_t)b; break; }
-                rem -= c;
+        // Parallel single-warp (8 bins/lane) descending scan of hist[256]
+        if (tid < 32) {
+            const int b_hi = 255 - tid * 8;
+            uint32_t local_sum = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) local_sum += hist[b_hi - i];
+            uint32_t w_incl = local_sum;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+                if (tid >= off) w_incl += up;
             }
-            prefix_bits = pfx | (chosen << shift);
-            remaining_k = rem;
+            const uint32_t my_beg = w_incl - local_sum;
+            const uint32_t rem_u = remaining_k;
+            if (my_beg < rem_u && rem_u <= w_incl) {
+                uint32_t rem_cur = rem_u - my_beg;
+                uint32_t chosen = 0u;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t c = hist[b_hi - i];
+                    if (rem_cur <= c) { chosen = static_cast<uint32_t>(b_hi - i); break; }
+                    rem_cur -= c;
+                }
+                prefix_bits = pfx | (chosen << shift);
+                remaining_k = rem_cur;
+            }
         }
         __syncthreads();
     }
     if (tid == 0) tau_ord[q] = prefix_bits;
 }
 
+// Wave 7A: 4-CTA/SM (23.6 KiB SMEM vs 73.8 KiB = 4x occupancy!) L2-Streaming Compact Top-2048 Selector!
+//   - Streams L2-hot cand[t][0..n-1] via aligned uint4 (2 pairs/load), ZERO 64 KiB SMEM copy!
+//   - Pass 1: 11-bit coarse histogram with register zero-bin + plain atomicAdd -> p0_bin, gt0_count, rem1.
+//   - Pass 2A (>98% of rows, p0_count <= 1920): collects gt0 indices into s_pool[0..2047] + p0 pairs
+//     into s_p0[1920], finishes exact 21-bit selection + tie-break + distinct-index guard in SMEM!
+//   - Pass 2B (overflow/all-tie fallback): exact 11+10-bit sub-radix + tie-only index radix + distinct-index guard!
+//   - 100% bit-exact match to select_topk_pairs_desc and dsa_indexer_select_topk_kernel!
 template <int kCandCap>
-__global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
-    const uint64_t* __restrict__ cand,   // [T, kCandCap]
+__global__ void __launch_bounds__(256, 4) dsa_indexer_select_compact_kernel(
+    const uint64_t* __restrict__ cand,   // [T, cand_stride]
     const unsigned int* __restrict__ cand_cnt,
     int cand_stride,
     int pos_start, int topk, int T,
     int32_t* __restrict__ topk_out,
     int32_t* __restrict__ topk_len,
-    unsigned char* __restrict__ repair) {
+    unsigned char* __restrict__ repair,
+    unsigned int* __restrict__ any_repair = nullptr) {
 
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1297,39 +2213,575 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
 
     if (seq_len <= topk) {
-        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
-        if (tid == 0) topk_len[t] = seq_len;
+        for (int i = tid; i < seq_len; i += 256) out_row[i] = i;
+        if (tid == 0) {
+            repair[t] = 0;
+            topk_len[t] = seq_len;
+        }
         return;
     }
 
     const unsigned int n_raw = cand_cnt[t];
     const unsigned int arena_cap = static_cast<unsigned int>(min(kCandCap, cand_stride));
-    // Rows outside the band are exact-repaired via the row path.
-    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= arena_cap);
+    const bool certified = (topk > 0) && (topk <= kIdxTopkMax) &&
+                           (n_raw >= static_cast<unsigned int>(topk)) && (n_raw <= arena_cap);
     if (!certified) {
-        // Underflow (fewer than topk keys >= tau) or overflow (arena full):
-        // exact repair pass recomputes the row and uses the row-based selector.
-        if (tid == 0) repair[t] = 1;
+        if (tid == 0) {
+            repair[t] = 1;
+            if (any_repair != nullptr) atomicOr(any_repair, 1u);
+        }
         return;
     }
 
-    // Static shared memory: kCandCap * 8 B + 17 KiB (82,976 B for 8192; 50,208 B for 4096).
-    // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
-    // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
-    __shared__ uint64_t s[kCandCap];
-    __shared__ uint64_t sel[kIdxTopkMax];
-    __shared__ uint32_t rhist[256];
-    const int n = (int)n_raw;
-    for (int i = tid; i < n; i += blockDim.x) {
-        s[i] = cand[static_cast<size_t>(t) * cand_stride + i];
-    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = static_cast<int>(n_raw);
+    const uint64_t* src_row = cand + static_cast<size_t>(t) * cand_stride;
+    const bool u4_aligned = ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u);
+    const int n2 = u4_aligned ? (n >> 1) : 0;
+    const int n2_round = (n2 + 255) & ~255;
+    const int n_round = (n + 255) & ~255;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_row);
+
+    // 23.6 KiB static SMEM -> GUARANTEED 4 CTAs/SM (1024 threads/SM) on GB10!
+    constexpr uint32_t kP0Cap = 1920u;
+    __shared__ alignas(16) uint32_t s_pool[2048 + kP0Cap * 2];
+    __shared__ alignas(16) uint32_t s_h128[128];
+    __shared__ uint32_t s_warp_sums[8];
+    __shared__ uint32_t sh_chosen_bin;
+    __shared__ uint32_t sh_chosen_cnt;
+    __shared__ uint32_t sh_gt_add;
+    __shared__ uint32_t sh_cnt0;
+    __shared__ uint32_t sh_cnt1;
+    __shared__ uint32_t sh_min_k;
+    __shared__ uint32_t sh_max_k;
+    __shared__ uint32_t sh_pfx;
+    __shared__ int sh_rem;
+
+    auto next_pow2 = [](int v) -> int {
+        int p = 1;
+        while (p < v) p <<= 1;
+        return p;
+    };
+
+    auto flag_repair = [&]() {
+        if (tid == 0) {
+            repair[t] = 1;
+            if (any_repair != nullptr) atomicOr(any_repair, 1u);
+        }
+    };
+
+    auto scan_hist_2048_desc = [&](const uint32_t* hist, int rem_in) {
+        const int b_hi = 2047 - tid * 8;
+        uint32_t local_sum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) local_sum += hist[b_hi - i];
+        uint32_t w_incl = local_sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) s_warp_sums[warp] = w_incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = s_warp_sums[w];
+                s_warp_sums[w] = run;
+                run += v;
+            }
+        }
+        __syncthreads();
+        const uint32_t my_end = s_warp_sums[warp] + w_incl;
+        const uint32_t my_beg = my_end - local_sum;
+        const uint32_t rem_u = static_cast<uint32_t>(rem_in);
+        if (my_beg < rem_u && rem_u <= my_end) {
+            uint32_t rem_cur = rem_u - my_beg;
+            int chosen = b_hi;
+            uint32_t chosen_c = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t c = hist[b_hi - i];
+                if (rem_cur <= c) {
+                    chosen = b_hi - i;
+                    chosen_c = c;
+                    break;
+                }
+                rem_cur -= c;
+            }
+            sh_chosen_bin = static_cast<uint32_t>(chosen);
+            sh_chosen_cnt = chosen_c;
+            sh_gt_add = rem_u - rem_cur;
+            sh_rem = static_cast<int>(rem_cur);
+        }
+        __syncthreads();
+    };
+
+    auto scan_hist_128_desc = [&](int shift) {
+        if (tid < 32) {
+            const int b_hi = 127 - tid * 4;
+            const uint32_t local_sum = s_h128[b_hi] + s_h128[b_hi - 1] + s_h128[b_hi - 2] + s_h128[b_hi - 3];
+            uint32_t w_incl = local_sum;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, w_incl, off);
+                if (tid >= off) w_incl += up;
+            }
+            const uint32_t my_beg = w_incl - local_sum;
+            const uint32_t rem_u = static_cast<uint32_t>(sh_rem);
+            if (my_beg < rem_u && rem_u <= w_incl) {
+                uint32_t rem_cur = rem_u - my_beg;
+                int chosen = b_hi;
+                uint32_t chosen_c = 0u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t c = s_h128[b_hi - i];
+                    if (rem_cur <= c) {
+                        chosen = b_hi - i;
+                        chosen_c = c;
+                        break;
+                    }
+                    rem_cur -= c;
+                }
+                sh_rem = static_cast<int>(rem_cur);
+                sh_pfx |= (static_cast<uint32_t>(chosen) << shift);
+                sh_chosen_cnt = chosen_c;
+            }
+        }
+        __syncthreads();
+    };
+
+    auto sort_and_store_u32 = [&](uint32_t* buf, int cnt, int32_t* dst) {
+        if (cnt <= 0) return;
+        if (cnt == 1) {
+            if (tid == 0) dst[0] = static_cast<int32_t>(buf[0]);
+            __syncthreads();
+            return;
+        }
+        const int n_pow2 = next_pow2(cnt);
+        for (int i = cnt + tid; i < n_pow2; i += 256) buf[i] = 0xFFFFFFFFu;
+        __syncthreads();
+        bitonic_sort_u32_fast(buf, n_pow2, tid);
+        for (int i = tid; i < cnt; i += 256) dst[i] = static_cast<int32_t>(buf[i]);
+        __syncthreads();
+    };
+
+    // Helper: finish selection in SMEM when all pivot-bucket pairs are in s_p0[0..n_p-1]
+    // and strictly-greater indices from outer bins are in s_pool[0..cur_gt-1].
+    auto finish_p_bucket_in_smem = [&](uint32_t cur_gt, uint32_t n_p, int rem_in) -> bool {
+        const uint64_t* s_p0 = reinterpret_cast<const uint64_t*>(s_pool + 2048);
+        const int n_p_i = static_cast<int>(n_p);
+        const int n_p_round = (n_p_i + 255) & ~255;
+
+        if (n_p == 1u) {
+            if (tid == 0) {
+                sh_pfx = tp_key(s_p0[0]);
+                sh_chosen_cnt = 1u;
+                sh_rem = 1;
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0) {
+                sh_pfx = tp_key(s_p0[0]) & 0xFFE00000u;
+                sh_chosen_cnt = n_p;
+                sh_rem = rem_in;
+            }
+            __syncthreads();
+
+            constexpr int kShifts[3] = {14, 7, 0};
+            constexpr uint32_t kMasks[3] = {0xFFE00000u, 0xFFFFC000u, 0xFFFFFF80u};
+#pragma unroll
+            for (int pass = 0; pass < 3; ++pass) {
+                if (sh_chosen_cnt == 1u && sh_rem == 1) {
+                    const uint32_t pfx = sh_pfx;
+                    for (int i = tid; i < n_p_i; i += 256) {
+                        const uint32_t key = tp_key(s_p0[i]);
+                        if ((key & kMasks[pass]) == pfx) sh_pfx = key;
+                    }
+                    __syncthreads();
+                    break;
+                }
+                if (tid < 128) s_h128[tid] = 0u;
+                __syncthreads();
+                const uint32_t pfx = sh_pfx;
+                for (int i = tid; i < n_p_i; i += 256) {
+                    const uint32_t key = tp_key(s_p0[i]);
+                    if ((key & kMasks[pass]) == pfx) atomicAdd(&s_h128[(key >> kShifts[pass]) & 0x7Fu], 1u);
+                }
+                __syncthreads();
+                scan_hist_128_desc(kShifts[pass]);
+            }
+        }
+
+        const uint32_t thresh = sh_pfx;
+        const int needed = sh_rem;
+        const uint32_t eq_count = sh_chosen_cnt;
+        if (needed <= 0 || needed > topk) return false;
+        const int n_gt = topk - needed;
+        const bool has_ties = (eq_count > static_cast<uint32_t>(needed));
+
+        uint32_t thresh_idx = 0xFFFFFFFFu;
+        if (has_ties) {
+            const bool fit21 = (seq_len <= (1 << 21));
+            if (tid == 0) {
+                sh_pfx = fit21 ? 0xFFE00000u : 0u;
+                sh_chosen_cnt = eq_count;
+                sh_rem = needed;
+            }
+            __syncthreads();
+
+            auto idx_radix_pass = [&](int shift, uint32_t pfx_mask, uint32_t bin_mask) {
+                if (tid < 128) s_h128[tid] = 0u;
+                __syncthreads();
+                const uint32_t pfx = sh_pfx;
+                for (int i = tid; i < n_p_i; i += 256) {
+                    if (tp_key(s_p0[i]) == thresh) {
+                        const uint32_t inv_idx = ~tp_idx(s_p0[i]);
+                        if ((inv_idx & pfx_mask) == pfx) atomicAdd(&s_h128[(inv_idx >> shift) & bin_mask], 1u);
+                    }
+                }
+                __syncthreads();
+                scan_hist_128_desc(shift);
+            };
+
+            if (!fit21) {
+                idx_radix_pass(28, 0u, 0xFu);
+                idx_radix_pass(21, 0xF0000000u, 0x7Fu);
+            }
+            idx_radix_pass(14, 0xFFE00000u, 0x7Fu);
+            idx_radix_pass(7,  0xFFFFC000u, 0x7Fu);
+            idx_radix_pass(0,  0xFFFFFF80u, 0x7Fu);
+            if (sh_chosen_cnt != static_cast<uint32_t>(sh_rem)) return false;
+            thresh_idx = ~sh_pfx;
+        }
+
+        if (n_gt > 0) {
+            if (static_cast<int>(cur_gt) < n_gt) {
+                if (tid == 0) sh_cnt0 = cur_gt;
+                __syncthreads();
+                for (int i = tid; i < n_p_round; i += 256) {
+                    const bool hit = (i < n_p_i) && (tp_key(s_p0[i]) > thresh);
+                    const uint32_t idx = hit ? tp_idx(s_p0[i]) : 0u;
+                    dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(n_gt), idx, hit, lane);
+                }
+                __syncthreads();
+            }
+            sort_and_store_u32(s_pool, n_gt, out_row);
+        }
+
+        if (tid == 0) sh_cnt0 = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_p_round; i += 256) {
+            const bool hit = (i < n_p_i) && (tp_key(s_p0[i]) == thresh) &&
+                             (!has_ties || (tp_idx(s_p0[i]) <= thresh_idx));
+            const uint32_t idx = hit ? tp_idx(s_p0[i]) : 0u;
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(needed), idx, hit, lane);
+        }
+        __syncthreads();
+        sort_and_store_u32(s_pool, needed, out_row + n_gt);
+        return true;
+    };
+
+    // Helper: finish from global cand[] when thresh is already known (overflow/tie paths).
+    auto finish_thresh_from_cand = [&](uint32_t thresh, int n_gt, int needed, uint32_t eq_count) -> bool {
+        if (needed <= 0 || needed > topk) return false;
+        const bool has_ties = (eq_count > static_cast<uint32_t>(needed));
+        uint32_t* s_sub = s_pool + 2048;
+        uint32_t thresh_idx = 0xFFFFFFFFu;
+
+        if (has_ties) {
+            if (tid == 0) { sh_pfx = 0u; sh_chosen_cnt = eq_count; sh_rem = needed; }
+            __syncthreads();
+            auto run_idx_pass = [&](int shift, uint32_t pfx_mask, uint32_t bin_mask) {
+                for (int i = tid; i < 2048; i += 256) s_sub[i] = 0u;
+                __syncthreads();
+                const uint32_t pfx = sh_pfx;
+                for (int i = tid; i < n; i += 256) {
+                    const uint64_t p = src_row[i];
+                    if (tp_key(p) == thresh) {
+                        const uint32_t inv_idx = ~tp_idx(p);
+                        if ((inv_idx & pfx_mask) == pfx) atomicAdd(&s_sub[(inv_idx >> shift) & bin_mask], 1u);
+                    }
+                }
+                __syncthreads();
+                scan_hist_2048_desc(s_sub, sh_rem);
+                if (tid == 0) sh_pfx |= (sh_chosen_bin << shift);
+                __syncthreads();
+            };
+            run_idx_pass(21, 0u, 0x7FFu);
+            run_idx_pass(10, 0xFFE00000u, 0x7FFu);
+            run_idx_pass(0,  0xFFFFFC00u, 0x3FFu);
+            if (sh_chosen_cnt != static_cast<uint32_t>(sh_rem)) return false;
+            thresh_idx = ~sh_pfx;
+        }
+
+        // Emit n_gt from s_pool[0..n_gt-1], then reuse s_pool[0..2047] for key == thresh!
+        sort_and_store_u32(s_pool, n_gt, out_row);
+
+        if (tid == 0) sh_cnt0 = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_round; i += 256) {
+            uint64_t p = (i < n) ? src_row[i] : 0ull;
+            const bool hit = (i < n) && (tp_key(p) == thresh) && (!has_ties || (tp_idx(p) <= thresh_idx));
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(needed), hit ? tp_idx(p) : 0u, hit, lane);
+        }
+        __syncthreads();
+        sort_and_store_u32(s_pool, needed, out_row + n_gt);
+        return true;
+    };
+
+    // =========================================================================
+    // PASS 1: Coalesced uint4 scan over L2-hot cand[t][0..n-1] -> 11-bit hist
+    // =========================================================================
+    for (int i = tid; i < 2048; i += 256) s_pool[i] = 0u;
     __syncthreads();
-    if (tid == 0) repair[t] = 0;
-    if (!select_topk_pairs_desc(s, n, out_row, topk, tid, blockDim.x, rhist, sel)) {
-        if (tid == 0) repair[t] = 1;
+
+    uint32_t zero_bin_cnt = 0u;
+    if (u4_aligned) {
+        for (int i = tid; i < n2_round; i += 256) {
+            const bool ok = (i < n2);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (ok) {
+                const uint4 v = ld_nc_u4(src_u4 + i);
+                b0 = v.y >> 21; // pair 0 key = high 32 bits of (v.x, v.y)
+                b1 = v.w >> 21; // pair 1 key = high 32 bits of (v.z, v.w)
+            }
+            const bool same2 = ok && (b0 == b1);
+            if (__all_sync(0xFFFFFFFFu, same2)) {
+                const uint32_t b_ref = __shfl_sync(0xFFFFFFFFu, b0, 0);
+                if (__all_sync(0xFFFFFFFFu, b0 == b_ref)) {
+                    if (lane == 0) {
+                        if (b_ref == 1024u) zero_bin_cnt += 64u;
+                        else atomicAdd(&s_pool[b_ref], 64u);
+                    }
+                } else {
+                    if (b0 == 1024u) zero_bin_cnt += 2u;
+                    else atomicAdd(&s_pool[b0], 2u);
+                }
+            } else if (ok) {
+                if (b0 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b0], 1u);
+                if (b1 == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b1], 1u);
+            }
+        }
+        if ((n & 1) && tid == 0) {
+            const uint32_t b = tp_key(src_row[n - 1]) >> 21;
+            if (b == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b], 1u);
+        }
+    } else {
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t b = tp_key(src_row[i]) >> 21;
+            if (b == 1024u) ++zero_bin_cnt; else atomicAdd(&s_pool[b], 1u);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        zero_bin_cnt += __shfl_xor_sync(0xFFFFFFFFu, zero_bin_cnt, off);
+    }
+    if (lane == 0 && zero_bin_cnt != 0u) atomicAdd(&s_pool[1024u], zero_bin_cnt);
+    __syncthreads();
+
+    scan_hist_2048_desc(s_pool, topk);
+    const uint32_t p0_bin = sh_chosen_bin;
+    const uint32_t p0_count = sh_chosen_cnt;
+    const uint32_t gt0_count = sh_gt_add;
+    const int rem1 = sh_rem;
+    const uint32_t p0_pfx = p0_bin << 21;
+
+    // =========================================================================
+    // PASS 2A (FAST PATH, >98% of rows): p0_count <= kP0Cap (1920)
+    // =========================================================================
+    if (p0_count <= kP0Cap) {
+        uint64_t* s_p0 = reinterpret_cast<uint64_t*>(s_pool + 2048);
+        if (tid == 0) { sh_cnt0 = 0u; sh_cnt1 = 0u; }
+        __syncthreads();
+
+        if (u4_aligned) {
+            for (int i = tid; i < n2_round; i += 256) {
+                const bool ok = (i < n2);
+                uint32_t k0 = 0u, idx0 = 0u, k1 = 0u, idx1 = 0u;
+                bool any_gt = false, any_eq = false;
+                if (ok) {
+                    const uint4 v = ld_nc_u4(src_u4 + i);
+                    idx0 = v.x; k0 = v.y;
+                    idx1 = v.z; k1 = v.w;
+                    const uint32_t b0 = k0 >> 21, b1 = k1 >> 21;
+                    any_gt = (b0 > p0_bin) || (b1 > p0_bin);
+                    any_eq = (b0 == p0_bin) || (b1 == p0_bin);
+                }
+                if (__any_sync(0xFFFFFFFFu, any_gt)) {
+                    dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, idx0, ok && ((k0 >> 21) > p0_bin), lane);
+                    dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, idx1, ok && ((k1 >> 21) > p0_bin), lane);
+                }
+                if (__any_sync(0xFFFFFFFFu, any_eq)) {
+                    dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, tp_pack(k0, idx0), ok && ((k0 >> 21) == p0_bin), lane);
+                    dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, tp_pack(k1, idx1), ok && ((k1 >> 21) == p0_bin), lane);
+                }
+            }
+            if ((n & 1) && tid == 0) {
+                const uint64_t p = src_row[n - 1];
+                const uint32_t b = tp_key(p) >> 21;
+                if (b > p0_bin) {
+                    const uint32_t sl = atomicAdd(&sh_cnt0, 1u);
+                    if (sl < gt0_count) s_pool[sl] = tp_idx(p);
+                } else if (b == p0_bin) {
+                    const uint32_t sl = atomicAdd(&sh_cnt1, 1u);
+                    if (sl < kP0Cap) s_p0[sl] = p;
+                }
+            }
+        } else {
+            for (int i = tid; i < n_round; i += 256) {
+                const bool ok = (i < n);
+                const uint64_t p = ok ? src_row[i] : 0ull;
+                const uint32_t b = tp_key(p) >> 21;
+                dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, tp_idx(p), ok && (b > p0_bin), lane);
+                dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, p, ok && (b == p0_bin), lane);
+            }
+        }
+        __syncthreads();
+
+        if (!finish_p_bucket_in_smem(gt0_count, p0_count, rem1)) {
+            flag_repair();
+            return;
+        }
+        if (tid == 0) {
+            repair[t] = 0;
+            topk_len[t] = topk;
+        }
         return;
     }
-    if (tid == 0) topk_len[t] = topk;
+
+    // =========================================================================
+    // PASS 2B (OVERFLOW PATH): p0_count > kP0Cap (tie-heavy / all-equal rows)
+    // =========================================================================
+    uint32_t* s_sub_hist = s_pool + 2048;
+    for (int i = tid; i < 2048; i += 256) s_sub_hist[i] = 0u;
+    if (tid == 0) {
+        sh_cnt0 = 0u;
+        sh_min_k = 0xFFFFFFFFu;
+        sh_max_k = 0u;
+    }
+    __syncthreads();
+
+    uint32_t th_min = 0xFFFFFFFFu, th_max = 0u;
+    for (int i = tid; i < n_round; i += 256) {
+        const bool ok = (i < n);
+        const uint64_t p = ok ? src_row[i] : 0ull;
+        const uint32_t k = tp_key(p);
+        const uint32_t b = k >> 21;
+        const bool is_gt = ok && (b > p0_bin);
+        const bool is_p0 = ok && (b == p0_bin);
+        if (is_p0) {
+            th_min = min(th_min, k);
+            th_max = max(th_max, k);
+            atomicAdd(&s_sub_hist[(k >> 10) & 0x7FFu], 1u);
+        }
+        if (__any_sync(0xFFFFFFFFu, is_gt)) {
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt0_count, tp_idx(p), is_gt, lane);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        th_min = min(th_min, __shfl_xor_sync(0xFFFFFFFFu, th_min, off));
+        th_max = max(th_max, __shfl_xor_sync(0xFFFFFFFFu, th_max, off));
+    }
+    if (lane == 0) {
+        if (th_min != 0xFFFFFFFFu) atomicMin(&sh_min_k, th_min);
+        if (th_max != 0u)          atomicMax(&sh_max_k, th_max);
+    }
+    __syncthreads();
+
+    if (sh_min_k == sh_max_k) {
+        if (!finish_thresh_from_cand(sh_min_k, static_cast<int>(gt0_count), rem1, p0_count)) {
+            flag_repair();
+            return;
+        }
+        if (tid == 0) {
+            repair[t] = 0;
+            topk_len[t] = topk;
+        }
+        return;
+    }
+
+    scan_hist_2048_desc(s_sub_hist, rem1);
+    const uint32_t p1_bin = sh_chosen_bin;
+    const uint32_t p1_count = sh_chosen_cnt;
+    const uint32_t gt1_total = gt0_count + sh_gt_add;
+    const int rem2 = sh_rem;
+    const uint32_t p1_pfx = p0_pfx | (p1_bin << 10);
+
+    if (p1_count <= kP0Cap) {
+        uint64_t* s_p0 = reinterpret_cast<uint64_t*>(s_pool + 2048);
+        if (tid == 0) { sh_cnt0 = gt0_count; sh_cnt1 = 0u; }
+        __syncthreads();
+        for (int i = tid; i < n_round; i += 256) {
+            const bool ok = (i < n);
+            const uint64_t p = ok ? src_row[i] : 0ull;
+            const uint32_t k = tp_key(p);
+            const bool in_p0 = ok && ((k & 0xFFE00000u) == p0_pfx);
+            const uint32_t sb = (k >> 10) & 0x7FFu;
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt1_total, tp_idx(p), in_p0 && (sb > p1_bin), lane);
+            dsa_warp_append_u64_sync(s_p0, sh_cnt1, kP0Cap, p, in_p0 && (sb == p1_bin), lane);
+        }
+        __syncthreads();
+        if (!finish_p_bucket_in_smem(gt1_total, p1_count, rem2)) {
+            flag_repair();
+            return;
+        }
+        if (tid == 0) {
+            repair[t] = 0;
+            topk_len[t] = topk;
+        }
+        return;
+    }
+
+    for (int i = tid; i < 2048; i += 256) s_sub_hist[i] = 0u;
+    if (tid == 0) sh_cnt0 = gt0_count;
+    __syncthreads();
+    for (int i = tid; i < n_round; i += 256) {
+        const bool ok = (i < n);
+        const uint64_t p = ok ? src_row[i] : 0ull;
+        const uint32_t k = tp_key(p);
+        const bool in_p0 = ok && ((k & 0xFFE00000u) == p0_pfx);
+        const uint32_t sb = (k >> 10) & 0x7FFu;
+        if (in_p0 && (sb == p1_bin)) atomicAdd(&s_sub_hist[k & 0x3FFu], 1u);
+        if (__any_sync(0xFFFFFFFFu, in_p0 && (sb > p1_bin))) {
+            dsa_warp_append_u32_sync(s_pool, sh_cnt0, gt1_total, tp_idx(p), in_p0 && (sb > p1_bin), lane);
+        }
+    }
+    __syncthreads();
+
+    scan_hist_2048_desc(s_sub_hist, rem2);
+    const uint32_t thresh = p1_pfx | sh_chosen_bin;
+    const uint32_t eq_count = sh_chosen_cnt;
+    const uint32_t gt2_add = sh_gt_add;
+    const int needed = sh_rem;
+    const int n_gt = static_cast<int>(gt1_total + gt2_add);
+
+    if (gt2_add > 0u) {
+        if (tid == 0) sh_cnt0 = gt1_total;
+        __syncthreads();
+        for (int i = tid; i < n_round; i += 256) {
+            const bool ok = (i < n);
+            const uint64_t p = ok ? src_row[i] : 0ull;
+            const uint32_t k = tp_key(p);
+            const bool hit = ok && ((k & 0xFFFFFC00u) == p1_pfx) && (k > thresh);
+            if (__any_sync(0xFFFFFFFFu, hit)) {
+                dsa_warp_append_u32_sync(s_pool, sh_cnt0, static_cast<uint32_t>(n_gt), tp_idx(p), hit, lane);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!finish_thresh_from_cand(thresh, n_gt, needed, eq_count)) {
+        flag_repair();
+        return;
+    }
+    if (tid == 0) {
+        repair[t] = 0;
+        topk_len[t] = topk;
+    }
 }
 
 inline void launch_dsa_indexer_select_topk(
@@ -1358,9 +2810,12 @@ inline void launch_dsa_indexer_select_topk(
     } else if (pos_start + T <= 4096) {
         dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
-    } else {
-        // Default long-row path: fused single-read candidate-cache select.
+    } else if (topk <= kIdxTopkMax) {
+        // 4-CTA/SM 8-warp float4 2-pass histogram top-2048 selector (100% bit-exact!).
         dsa_indexer_select_topk_fast_kernel<<<T, 256, 0, stream>>>(
+            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
+    } else {
+        dsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
     }
 }
@@ -1753,7 +3208,7 @@ __global__ void dsa_indexer_select_topk_dpos_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[8192];
+    __shared__ alignas(16) uint32_t s_keys[8192];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
@@ -1971,7 +3426,7 @@ __global__ void dsa_indexer_select_topk_batch_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[8192];
+    __shared__ alignas(16) uint32_t s_keys[8192];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
@@ -2303,7 +3758,7 @@ __global__ void dsa_indexer_select_topk_tree_dpos_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[8192];
+    __shared__ alignas(16) uint32_t s_keys[8192];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
@@ -2444,7 +3899,7 @@ __global__ void dsa_indexer_select_topk_tree_dpos_devmask_kernel(
         return;
     }
 
-    __shared__ uint32_t s_keys[8192];
+    __shared__ alignas(16) uint32_t s_keys[8192];
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];

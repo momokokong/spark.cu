@@ -322,3 +322,37 @@ Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-c
 | **87K 後 `MemAvailable`** | `22.26 GiB` | `23.74 GiB` | **`25.25 GiB`** | **`+2.99 GiB`** |
 | **Vision OCR** | 3/4 strict | **`4/4` PASS** | **`4/4` PASS (0 misses)** | Improved |
 | `/tokenize` & `/v1/completions` | N/A | N/A | **HTTP `200` PASS** | New (`v10.2`) |
+
+---
+
+<a name="v10-5-1-hybrid-band0"></a>
+## 繁體中文／English：`spark.cu v10.5.1-hybrid`（`8f84f48030` + PR `#12` + Band-0 Trunk W2）三方 A/B 實測（Run 13/14）
+
+上游 `andginja/spark.cu` **`v10.5.1`（`8f84f48030`）** 整合了 **`v10.4`（native CUDA 13 cuBLASLt MXFP8、fused ReLU2/WHT16-amax、`BN=256` MoE、`M=16 C8` 大改）**、**`v10.4.1`（CUDA `<13.4` `sm_121a` odd UR bug 防護）**、**`v10.5`（Split-Q FlashAttention-2 DSA MQA、`QTILE=128` 4-MMA ILP streaming indexer、16K interleaved C4）** 與 **PR `#12`（`--w1-bitplane-inplace` prefill 正確性／效能修復＋`think-rep` 修復）**。
+
+本分支保留上游全部新功能（包含 `prompt_allows_shortlist` 與 `slot_use_band1_tier_`），並無衝突移植 `Vision INTER_CUBIC`、`kMaxVisionImgTokens=65536`、`Tier-1 CJK FR-Spec` 與 `Band-0` `trunk_w2_scan_rows()`（[`patches/spark_cu_v10_5_1_hybrid_visfix_cjk_tier1_band0.patch`](../patches/spark_cu_v10_5_1_hybrid_visfix_cjk_tier1_band0.patch)）。
+
+- **Binary**: `spark-cu-v10.5.1-hybrid-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `16M`, SHA-256 `7ba6697a1cf249c73e49df60fe8ba2f7d0dda3b0520bcd03daa32bfd5efb8d7e`)
+- **Tests**: `test_suffix_automaton`, `test_http_server`, `test_scheduler` (incl. PR `#12` `think-rep`), `test_kv_headroom`, `test_prefix_plan`, `test_spec_tree` (4/4), `test_topk_equiv`, `test_bitplane_w1_v10` (bit-exact bijection, `1.43×–1.56×` W1 speedup) — **ALL PASS**.
+- **PR `#12` Verification (`--w1-bitplane-inplace` `inp=1`)**: **FIXED!** Vision OCR **4/4 PASS (`misses=[]`)**, Japanese output completely coherent (0 garble / 0 hallucination), **GPU alloc drops `75.41 → 54.41 GiB` (`-21.00 GiB` UMA reclaimed!)**.
+- **Trade-off**: `inp=0` (default) achieves peak prefill (`44K/88K 7,953 / 7,861 tok/s`) and `conc_4_zh` (`160.62 agg tok/s`); `inp=1` trades ~`7%–18%` prefill/C4 speed for **`+21.00 GiB`** extra free unified memory.
+
+| Benchmark (1× DGX Spark `GB10`, `v10-crown`) | `v10.3-hybrid` (Run 12) | **`v10.5.1-hybrid inp=0` (Run 13 🏆)** | **`v10.5.1-hybrid inp=1` (Run 14)** | `Run 13` vs `Run 12` |
+|---|---:|---:|---:|---:|
+| **Startup GPU Alloc** | `75.41 GiB` | `75.41 GiB` | **`54.41 GiB` (`-21.00 GiB`)** | Parity |
+| **Post-`88K` `MemAvailable`** | `25.25 GiB` | `22.36 GiB` | **`43.35 GiB` (`+18.10 GiB`)** | `-2.89 GiB` |
+| **`zh_prose_low_t0`** | `93.66 tok/s` | **`104.52 tok/s`** | `95.40 tok/s` | **`+11.6%`** |
+| **`zh_prose_high_t0`** | `87.06 tok/s` | **`91.56 tok/s`** | `88.70 tok/s` | **`+5.2%`** |
+| **`openclaw_zh_emoji_t1`** | `82.30 tok/s` | **`94.01 tok/s`** | `83.72 tok/s` | **`+14.2%`** |
+| `zh_code_t1` | **`98.31 tok/s`** | `87.83 tok/s` | `96.95 tok/s` | `-10.7%` |
+| `en_code_t0` | **`115.16 tok/s`** | `95.14 tok/s` | `106.73 tok/s` | `-17.4%` |
+| `ja_fallback_t0` | `73.34 tok/s` | `78.38 tok/s` | **`81.72 tok/s`** | **`+6.9%`** |
+| **`conc_4_zh` (4-stream agg)** | `141.36 agg` | **`160.62 agg` (`9.56s`)** | `130.98 agg` (`11.73s`) | **`+13.6%`** |
+| **`post_vision_decode`** | `95.83 tok/s` | **`97.06 tok/s`** | `93.46 tok/s` | **`+1.3%`** |
+| **`Tech2Wild C1` Median / Agg** | **`137.99` / `122.62`** | `137.10` / `119.64` | `132.45` / `113.02` | `-0.6%` / `-2.4%` |
+| **`Tech2Wild C1` TTFT Median** | `159.8 ms` | **`154.3 ms`** | `227.6 ms` | **`-3.4%`** |
+| **`11K` Cold Prefill** | `2,130.1 ms` (`5,165`) | **`2,038.2 ms` (`5,459`)** | `2,332.9 ms` (`4,770`) | **`+5.7%`** |
+| **`44K` Cold Prefill** | `7,034.6 ms` (`6,206`) | **`5,552.1 ms` (`7,953`)** | `6,383.7 ms` (`6,917`) | **`+28.1%`** |
+| **`88K` Cold Prefill** | `14,115.3 ms` (`6,167`) | **`11,221.5 ms` (`7,861`)** | `12,797.2 ms` (`6,893`) | **`+27.5%`** |
+| **Vision OCR 4-Case** | 4/4 PASS | **4/4 PASS (0 misses)** | **4/4 PASS (0 misses)** | Parity |
+| `tool_choice`: `auto`/`req`/`named` | PASS/PASS/PASS | **PASS/PASS/PASS** | **PASS/PASS/PASS** | Parity |

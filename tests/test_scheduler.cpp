@@ -232,6 +232,33 @@ private:
     std::vector<int32_t> remaining_seen_;
 };
 
+// Mock backend for ThinkRep: emits 1+4 token rounds with a repeating phrase so the
+// think_rep guard can fire at any round position (primary or extra).
+class ThinkRepMockBackend : public IBatchBackend {
+public:
+    int shift = 0;
+    int n = 0;
+    std::vector<int32_t> fed;
+    std::mutex mu;
+    int32_t next_tok() {
+        int k = n++;
+        return k < shift ? 6000 + k : 5000 + (k - shift) % 10;
+    }
+    int32_t max_batch_size() const override { return 1; }
+    PrefillResult prefill_slot(int32_t, const std::vector<int32_t>&, const SamplingParams&,
+                               const std::vector<ImageAttachment>&) override {
+        PrefillResult p; p.first_token = 34; p.prompt_tokens = 4; p.ok = true; return p;
+    }
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& s) override {
+        std::lock_guard<std::mutex> lk(mu);
+        fed.push_back(s[0].last_token);
+        BatchStepOutput o; o.slot_id = s[0].slot_id; o.token_id = next_tok(); o.num_extra_tokens = 4;
+        for (int i = 0; i < 4; ++i) o.extra_tokens[i] = next_tok();
+        return {o};
+    }
+    void free_slot(int32_t) override {}
+};
+
 static std::string raw_http_call(int port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
@@ -619,6 +646,35 @@ int main(int argc, char** argv) {
             CHECK(out1[2] == 35);
         }
         std::printf("[PASS] Issue #10: multi-token round capped at thinking budget, [/THINK] in own round\n");
+    }
+
+    // 4c. Think-repetition guard fires on primary or any extra of a multi-token round:
+    //     committed extras stay in reasoning and [/THINK] is fed to the backend.
+    {
+        int bad = 0;
+        for (int shift = 0; shift < 5; ++shift) {
+            ThinkRepMockBackend b; b.shift = shift;
+            SchedulerConfig cfg; cfg.max_batch = 1; cfg.enable_think_guard = true;
+            ContinuousBatchScheduler sched(b, cfg);
+            sched.start();
+            ScheduledRequest r; r.request_id = "rep"; r.prompt_ids = {1, 3, 1300, 4};
+            r.sampling.seed = 1; r.sampling.max_tokens = 4000; r.sampling.thinking_budget = 1000;
+            std::vector<int32_t> out; GenerationStats st;
+            int close = -1;
+            sched.submit_and_stream(std::move(r), [&](int32_t t) {
+                out.push_back(t);
+                if (t == 35 && close < 0) close = int(out.size()) - 1;
+                return !(close >= 0 && int(out.size()) > close + 8);
+            }, st);
+            sched.stop();
+            bool fed = false;
+            for (int32_t t : b.fed) fed = fed || t == 35;
+            if (close < 0 || !fed) ++bad;
+            std::printf("  think_rep shift=%d: close_at=%d, fed_think_end=%s\n",
+                        shift, close, fed ? "yes" : "NO");
+        }
+        CHECK(bad == 0);
+        std::printf("[PASS] Think-repetition guard round feeds [/THINK] from primary and every extra position\n");
     }
 
     // 5. End-to-end HttpServer + ContinuousBatchScheduler: 4 concurrent HTTP/SSE clients batched at B=4!

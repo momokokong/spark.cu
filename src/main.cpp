@@ -353,6 +353,46 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
     return classify_band0_token(tok, id) >= 0;
 }
 
+// V10.4: Prompt-level Band-0 eligibility check — detects both raw non-ASCII UTF-8 tokens
+// AND JSON-escaped non-Latin codepoints (\uXXXX with cp >= 0x0250 outside 0x2000..0x206F / 0x20AC)
+// even when split across BPE token boundaries (e.g. multilingual-evidence Korean JSON tool outputs!).
+static bool prompt_allows_shortlist(const chonk::TekkenTokenizer& tok, const std::vector<int32_t>& ids) {
+    int esc_state = 0; // 0=idle, 1=saw '\', 2..5=reading 4 hex digits after "\u"
+    uint32_t hex_acc = 0u;
+    for (int32_t id : ids) {
+        if (!is_ascii_token(tok, id)) return false;
+        if (id < tok.num_special_tokens()) { esc_state = 0; continue; }
+        std::string_view sv = tok.token_bytes(id, false);
+        for (unsigned char c : sv) {
+            if (esc_state == 0) {
+                if (c == '\\') esc_state = 1;
+            } else if (esc_state == 1) {
+                if (c == 'u' || c == 'U') { esc_state = 2; hex_acc = 0u; }
+                else if (c == '\\') esc_state = 1;
+                else esc_state = 0;
+            } else {
+                uint32_t nib = 16u;
+                if (c >= '0' && c <= '9') nib = c - '0';
+                else if (c >= 'a' && c <= 'f') nib = 10u + (c - 'a');
+                else if (c >= 'A' && c <= 'F') nib = 10u + (c - 'A');
+                if (nib < 16u) {
+                    hex_acc = (hex_acc << 4) | nib;
+                    ++esc_state;
+                    if (esc_state == 6) {
+                        if (hex_acc >= 0x0250u && !(hex_acc >= 0x2000u && hex_acc <= 0x206Fu) && hex_acc != 0x20ACu) {
+                            return false;
+                        }
+                        esc_state = 0;
+                    }
+                } else {
+                    esc_state = (c == '\\') ? 1 : 0;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static std::vector<int32_t> build_tiered_vocab_shortlist(
     const chonk::TekkenTokenizer& tok,
     int target_tier0_size,
@@ -448,9 +488,7 @@ static void run_generation_core(
     const bool use_mtp = (eff_mtp > 0 && sp.max_tokens > 1 && eng.options().load_mtp && eng.config().mtp.enabled);
     bool allow_shortlist = true;
     if (tok_opt != nullptr && tok_opt->is_loaded()) {
-        for (int32_t id : prompt_ids) {
-            if (!is_ascii_token(*tok_opt, id)) { allow_shortlist = false; break; }
-        }
+        allow_shortlist = prompt_allows_shortlist(*tok_opt, prompt_ids);
     }
     std::mt19937_64 rng(sp.seed >= 0 ? static_cast<uint64_t>(sp.seed)
                                      : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -594,15 +632,20 @@ static void run_generation_core(
             if (!keep_going) break;
         }
     } else if (use_dflash) {
-        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (100% Lossless!)
+        // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (1-Graph Zero-Sync, 100% Lossless!)
         const int df_B_cfg = eng.dflash_block_size();
         int32_t df_cand_ids[kMaxV * 32];
         float   df_cand_probs[kMaxV * 32];
+        int df_pending_ingest = 0;
         while (stats.completion_tokens < sp.max_tokens) {
             const int max_rem = std::max(1, sp.max_tokens - stats.completion_tokens);
             const int kv_avail = eng.options().max_seq_len - kv_pos - 1;
             const int B = std::min({df_B_cfg, max_rem, kv_avail + 1});
-            if (B < 2 || !eng.dflash_slot_ready(0, kv_pos)) {
+            if (B < 2 || !eng.dflash_slot_ready(0, kv_pos - df_pending_ingest)) {
+                if (df_pending_ingest > 0) {
+                    eng.dflash_ingest_from_last_taps(0, df_pending_ingest, kv_pos - df_pending_ingest);
+                    df_pending_ingest = 0;
+                }
                 int32_t fed_tok = next_tok;
                 if (greedy) {
                     next_tok = eng.step_trunk_m1_greedy(fed_tok, kv_pos, false);
@@ -623,16 +666,15 @@ static void run_generation_core(
             int n_acc = 0;
 
             if (greedy) {
-                eng.step_dflash_draft_c1(0, next_tok, kv_pos, B, 0.0f, 0ULL, allow_shortlist, verify_toks);
-                eng.step_trunk_verify_c1(0, verify_toks, B, kv_pos, allow_shortlist, target);
+                eng.step_dflash_fused_c1(0, next_tok, kv_pos, df_pending_ingest, B, 0.0f, 0ULL, allow_shortlist,
+                                         verify_toks, target);
                 while (n_acc < K && target[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                 for (int i = 0; i < n_acc; ++i) emitted[i] = verify_toks[i + 1];
                 emitted[n_acc] = target[n_acc];
             } else {
                 const uint64_t rseed = rng();
-                eng.step_dflash_draft_c1(0, next_tok, kv_pos, B, sp.temperature, rseed, allow_shortlist,
-                                         verify_toks, df_cand_ids, df_cand_probs);
-                eng.step_trunk_verify_c1(0, verify_toks, B, kv_pos, allow_shortlist, target,
+                eng.step_dflash_fused_c1(0, next_tok, kv_pos, df_pending_ingest, B, sp.temperature, rseed, allow_shortlist,
+                                         verify_toks, target, df_cand_ids, df_cand_probs,
                                          sample_ids.data(), sample_vals.data());
                 for (int i = 0; i < K; ++i) {
                     build_top512_probs(sample_ids.data() + i * 512, sample_vals.data() + i * 512, sp, probs_buf);
@@ -658,9 +700,6 @@ static void run_generation_core(
             bool keep_going = true;
             int stop_slot = n_acc;
             for (int i = 0; i <= n_acc; ++i) {
-                if (tok_opt != nullptr && allow_shortlist && !is_ascii_token(*tok_opt, emitted[i])) {
-                    allow_shortlist = false;
-                }
                 if (!emit_one(emitted[i])) {
                     keep_going = false;
                     stop_slot = i;
@@ -669,7 +708,8 @@ static void run_generation_core(
             }
             const int n_emit = stop_slot + 1;
             eng.commit_gdp_slot(0, stop_slot, B);
-            eng.dflash_ingest_from_last_taps(0, n_emit, kv_pos);
+            eng.update_slot_draft_context(0, emitted, n_emit);
+            df_pending_ingest = n_emit;
             for (int i = 0; i < n_emit; ++i) processed_tokens.push_back(verify_toks[i]);
             d_last_h = eng.d_final_hidden() + static_cast<size_t>(stop_slot) * eng.config().dim;
             kv_pos += n_emit;
@@ -1239,12 +1279,9 @@ public:
                 first_tok = sample_from_probs(probs, ss.rng);
             }
 
-            bool prompt_ascii = true;
-            for (int32_t id : prompt_ids) {
-                if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
-            }
-            if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+            bool prompt_ascii = prompt_allows_shortlist(tok_, prompt_ids);
             ss.allow_shortlist = prompt_ascii;
+            ss.dflash_pending_ingest = 0;
             eng_.update_slot_draft_context(slot_id, prompt_ids.data(), T_full);
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
 
@@ -1498,12 +1535,9 @@ public:
                                            cvals.data() + static_cast<size_t>(c) * 512, sp, probs);
                         first_tok = sample_from_probs(probs, ss.rng);
                     }
-                    bool prompt_ascii = true;
-                    for (int32_t id : pids) {
-                        if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
-                    }
-                    if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+                    bool prompt_ascii = prompt_allows_shortlist(tok_, pids);
                     ss.allow_shortlist = prompt_ascii;
+                    ss.dflash_pending_ingest = 0;
                     eng_.update_slot_draft_context(s, pids.data(), static_cast<int>(pids.size()));
                     eng_.update_slot_draft_context(s, &first_tok, 1);
                     // Wave 5E (Specialist 5): Fix Prompt-Blind MTP in prefill_batch()!
@@ -1711,13 +1745,10 @@ public:
                 first_tok = sample_from_probs(probs, ss.rng);
             }
 
-            // Track whether prompt is pure ASCII+Special (enables lossless 123K shortlist & 2-stage fast LM head!)
-            bool prompt_ascii = true;
-            for (int32_t id : eff_ids) {
-                if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
-            }
-            if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+            // Track whether prompt is Band-0 eligible (no non-Latin UTF-8 or \uXXXX escapes -> fast MTP/DFlash shortlist; trunk always 262K!)
+            bool prompt_ascii = prompt_allows_shortlist(tok_, eff_ids);
             ss.allow_shortlist = prompt_ascii;
+            ss.dflash_pending_ingest = 0;
             eng_.update_slot_draft_context(slot_id, eff_ids.data(), static_cast<int>(eff_ids.size()));
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
 
@@ -1931,7 +1962,7 @@ public:
                         ss.processed_tokens.push_back(verify_toks[j]);
                         ss.sync_toks[j] = emitted[j];
                         ss.sam.feed_one(emitted[j]);
-                        if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                        // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                     }
                     // Lazy MTP sync: leave latest n_emit tokens in ss.sync_toks[] (matches d_slot_verify_hidden_[0..n_emit-1]!)
                     ss.n_sync = n_emit;
@@ -1986,7 +2017,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2038,7 +2069,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2055,8 +2086,9 @@ public:
         }
 
         // ====================================================================
-        // V5 C1 Fast Path 1B: Native CUDA 13 DFlash 2 Parallel Block-Diffusion (100% Lossless!)
-        //   Supports BOTH greedy (T=0, CUDA-Graph captured) AND stochastic (T>0, Leviathan exact)!
+        // V5/V10.4 C1 Fast Path 1B: 1-Graph Zero-Sync DFlash 2 Parallel Block-Diffusion (100% Lossless!)
+        //   Supports BOTH greedy (T=0) AND stochastic (T>0) in ONE captured CUDA Graph!
+        //   Falls through seamlessly to EAGLE-3 Dyn-Morph on prefix-cache Turn 2+ or B >= 2 concurrency!
         // ====================================================================
         if (B == 1 && eng_.dflash_loaded()) {
             const auto& sd = active_slots[0];
@@ -2065,7 +2097,7 @@ public:
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             const int df_B = std::min({eng_.dflash_block_size(), max_rem, kv_avail + 1});
             if (!sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
-                df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
+                df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest)) {
                 const int K = df_B - 1;
                 int32_t verify_toks[kMaxV] = {};
                 int32_t target_toks[kMaxV] = {};
@@ -2073,12 +2105,9 @@ public:
                 int n_acc = 0;
 
                 if (sd.sampling.temperature <= 0.0f) {
-                    eng_.step_dflash_draft_c1(
-                        sd.slot_id, sd.last_token, sd.kv_pos, df_B, 0.0f, 0ULL,
-                        ss.allow_shortlist, verify_toks);
-                    eng_.step_trunk_verify_c1(
-                        sd.slot_id, verify_toks, df_B, sd.kv_pos,
-                        ss.allow_shortlist, target_toks);
+                    eng_.step_dflash_fused_c1(
+                        sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B, 0.0f, 0ULL,
+                        ss.allow_shortlist, verify_toks, target_toks);
                     while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                     for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
                     emitted[n_acc] = target_toks[n_acc];
@@ -2088,12 +2117,11 @@ public:
                     std::vector<int32_t> t_ids(static_cast<size_t>(df_B) * 512);
                     std::vector<float>   t_vals(static_cast<size_t>(df_B) * 512);
                     const uint64_t rseed = ss.rng();
-                    eng_.step_dflash_draft_c1(
-                        sd.slot_id, sd.last_token, sd.kv_pos, df_B, sd.sampling.temperature, rseed,
-                        ss.allow_shortlist, verify_toks, df_cand_ids, df_cand_probs);
-                    eng_.step_trunk_verify_c1(
-                        sd.slot_id, verify_toks, df_B, sd.kv_pos,
-                        ss.allow_shortlist, target_toks, t_ids.data(), t_vals.data());
+                    eng_.step_dflash_fused_c1(
+                        sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
+                        sd.sampling.temperature, rseed, ss.allow_shortlist,
+                        verify_toks, target_toks, df_cand_ids, df_cand_probs,
+                        t_ids.data(), t_vals.data());
 
                     std::vector<std::pair<int32_t, float>> probs;
                     probs.reserve(512);
@@ -2121,14 +2149,14 @@ public:
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
-                eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
-                // If this slot stepped under DFlash2, MTP KV is behind; disable MTP on this slot if B grows later
+                ss.dflash_pending_ingest = n_emit;
+                // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
                 ss.use_mtp = false;
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
@@ -2239,7 +2267,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2304,7 +2332,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[node_j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2361,7 +2389,7 @@ public:
                     ss.processed_tokens.push_back(fed);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2452,7 +2480,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2543,7 +2571,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2607,7 +2635,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2700,7 +2728,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2719,17 +2747,16 @@ public:
         }
 
         // Check if all active slots can run Batched 1-Graph MTP together (B = 1..batch_mtp_max_b, up to 16/32!)
-        // B = 1..3 uses k_draft=3 (M_ver<=12); B = 4 uses k_draft=2 (M_ver=12 -> stays on ALL V10 T<=12 fused kernels!);
-        // B = 5..batch_mtp_max_b uses k_draft=1 (B=16 -> M_ver=32 on w2_mlp768_det!).
-        const int k_draft = (B >= 5) ? 1
-                          : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
-                                 ? eng_.options().batch_mtp_depth
-                                 : ((B == 4) ? 2 : 3));
-        const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
+        // V10.4: Single-source-of-truth k_draft + sync_stride shared with model.cu
+        int max_batch_kv_pos = 0;
+        for (int b = 0; b < B; ++b) {
+            if (active_slots[b].kv_pos > max_batch_kv_pos) max_batch_kv_pos = active_slots[b].kv_pos;
+        }
+        const int k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
+        const int sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
         const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
-        // Wave 5E (Specialist 5): Dynamic Tail MTP Re-Promotion!
-        // When concurrency drops to B <= batch_mtp_max_b, promote tail slots admitted under C16/C32 back into MTP!
-        if (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp && !eng_.dflash_loaded()) {
+        // Wave 5E / V10.4: Dynamic Tail MTP Re-Promotion (also promotes slots that started C1 under DFlash2 when B grows to >= 2!)
+        if (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp) {
             for (int b = 0; b < B; ++b) {
                 const auto& sd = active_slots[b];
                 auto& ss = slots_[sd.slot_id];
@@ -2737,6 +2764,7 @@ public:
                     (sd.sampling.max_tokens - sd.generated_tokens) >= 8 &&
                     sd.kv_pos + k_draft + 1 < eng_.options().max_seq_len) {
                     ss.use_mtp = true;
+                    ss.dflash_pending_ingest = 0;
                     ss.mtp_pos = 0;
                     ss.n_sync = 1;
                     ss.sync_toks[0] = sd.last_token;
@@ -2791,7 +2819,7 @@ public:
                 ss.processed_tokens.push_back(sd.last_token);
                 ss.last_hidden_row = 0;
                 if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(chosen);
-                if (ss.allow_shortlist && !is_ascii_token(tok_, chosen)) ss.allow_shortlist = false;
+                eng_.update_slot_draft_context(sd.slot_id, &chosen, 1);
                 // Keep MTP alive on ALL slots! step_m1_batch updated d_slot_verify_hidden_[slot, 0],
                 // so resetting sync_toks[0]=chosen resumes Batched 1-Graph MTP on the very next step!
                 if (ss.use_mtp) {
@@ -2902,8 +2930,8 @@ public:
                 ss.processed_tokens.push_back(bout[b].verify_toks[i]);
                 ss.sync_toks[i] = emitted[i];
                 if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[i]);
-                if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[i])) ss.allow_shortlist = false;
             }
+            eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
             ss.n_sync = n_emit;
             ss.last_hidden_row = n_emit - 1;
 
@@ -3072,6 +3100,7 @@ private:
         bool allow_shortlist = true;
         int mtp_pos = 0;
         int peagle3_ctx_len = 0;
+        int dflash_pending_ingest = 0;
         int n_sync = 0;
         int last_hidden_row = 0;
         int last_snapped_len = 0;
@@ -3089,6 +3118,7 @@ private:
             allow_shortlist = true;
             mtp_pos = 0;
             peagle3_ctx_len = 0;
+            dflash_pending_ingest = 0;
             n_sync = 0;
             last_hidden_row = 0;
             last_snapped_len = 0;
@@ -3677,6 +3707,7 @@ int main(int argc, char** argv) {
             eng.run_profile_prefill(2048);
             eng.run_profile_prefill(4096);
             eng.run_profile_prefill(7680);
+            eng.run_profile_prefill(16384);
             return 0;
         }
 
@@ -3711,8 +3742,8 @@ int main(int argc, char** argv) {
             }
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
-            sched_cfg.prefill_chunk_tokens = 4096;
-            sched_cfg.prefill_token_budget_per_tick = 4096;
+            sched_cfg.prefill_chunk_tokens = chonk::kDefaultPrefillChunkTokens;
+            sched_cfg.prefill_token_budget_per_tick = chonk::kDefaultPrefillChunkTokens;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
                 std::string_view b = tokenizer.token_bytes(tok, false);
                 return b.find('\n') != std::string_view::npos;

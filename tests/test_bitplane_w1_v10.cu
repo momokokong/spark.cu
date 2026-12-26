@@ -262,7 +262,7 @@ static void test_bitplane_w1_exact_and_conformal() {
     }
 
     // Build realistic heavy-tailed latent activations X_lat_h [12, 768]
-    const int MAX_TEST_M = 12;
+    const int MAX_TEST_M = 16;
     std::vector<__half> h_x(static_cast<size_t>(MAX_TEST_M) * K_lat);
     for (int m = 0; m < MAX_TEST_M; ++m) {
         for (int k = 0; k < K_lat; ++k) {
@@ -481,8 +481,8 @@ static void test_bitplane_w1_exact_and_conformal() {
     run_mask_test(5);
     run_mask_test(8);
 
-    // ---- 2c. M=8 & M=12 List-Dedup (MAX_M=8 & MAX_M=12) Bit-Exact & Conformal ----
-    for (int M : {8, 12}) {
+    // ---- 2c. M=8, M=12 & M=16 List-Dedup (MAX_M=8, MAX_M=12 & MAX_M=16 TILE_R=32) Bit-Exact & Conformal ----
+    for (int M : {8, 12, 16}) {
         const size_t out_n = static_cast<size_t>(M) * TOP_K * N_mid;
         std::vector<__half> h_ref(out_n), h_got(out_n);
 
@@ -553,7 +553,7 @@ static void test_bitplane_w1_exact_and_conformal() {
     CUDA_CHECK(cudaFree(d_u_toks));
     CUDA_CHECK(cudaFree(d_u_slots));
     CUDA_CHECK(cudaFree(d_stats));
-    std::printf("  PASS: All M=1,4,8,12 exact (0.0 err) & conformal (cos>=0.9999) checks passed!\n");
+    std::printf("  PASS: All M=1,4,8,12,16 exact (0.0 err) & conformal (cos>=0.9999) checks passed!\n");
 }
 
 // ============================================================================

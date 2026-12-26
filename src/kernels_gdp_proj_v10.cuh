@@ -1614,7 +1614,7 @@ __global__ void __launch_bounds__(WARPS_OUT * 32, (WARPS_OUT == 2 ? 6 : 3)) wht1
     }
 }
 
-// Host launcher: Fused GDP `wqkv_gate` (WHT16-NVFP4) + `w_decay_beta` (BF16) for M = 1..12!
+// Host launcher: Fused GDP `wqkv_gate` (WHT16-NVFP4) + `w_decay_beta` (BF16) for M = 1..16!
 inline cudaError_t launch_gdp_wqkvg_ab_fused_v10(
     const Wht16Nvfp4Weight& W_qkvg,
     const __nv_bfloat16*    W_ab_bf16,
@@ -1628,7 +1628,7 @@ inline cudaError_t launch_gdp_wqkvg_ab_fused_v10(
     cudaStream_t            stream = nullptr,
     float                   x_prescale = kWht16DefaultXPrescale)
 {
-    if (M <= 0 || M > 12 || !W_qkvg.w_e2m1 || !W_qkvg.s_ue4m3 || !W_ab_bf16 || !X_bf16 || !Y_qkvz || !Y_ab) {
+    if (M <= 0 || M > 16 || !W_qkvg.w_e2m1 || !W_qkvg.s_ue4m3 || !W_ab_bf16 || !X_bf16 || !Y_qkvz || !Y_ab) {
         return cudaErrorInvalidValue;
     }
     const int N_qkvz = W_qkvg.N;
@@ -1698,7 +1698,7 @@ inline cudaError_t launch_gdp_wqkvg_ab_fused_v10(
         else if (M == 5) return go_stream(std::integral_constant<int, 5>{});
         else             return go_stream(std::integral_constant<int, 6>{});
     } else {
-        // M = 7..12: Pre-Transformed-X HMMA.16816 (cp.async, hoisted L2::evict_first) + leading `ab` CTAs!
+        // M = 7..16: Pre-Transformed-X HMMA.16816 (cp.async, hoisted L2::evict_first) + leading `ab` CTAs!
         constexpr int WARPS_OUT = 4;
         constexpr int OUT_TILE  = WARPS_OUT * 16;
         const uint32_t grid_ab   = static_cast<uint32_t>((N_ab + WARPS_OUT - 1) / WARPS_OUT);
@@ -1722,7 +1722,7 @@ inline cudaError_t launch_gdp_wqkvg_ab_fused_v10(
 }
 
 // Host launcher: Standalone High-BW WHT16-NVFP4 Linear (+ optional fused `clamped_relu2(16.0f)` + PDL!)
-// For 24x `shared_w1` [4096, 3072]: M=1..3 inline-SMEM GEMV (230 GB/s), M=4..12 PDL HMMA.16816 (220+ GB/s)!
+// For 24x `shared_w1` [4096, 3072]: M=1..3 inline-SMEM GEMV (230 GB/s), M=4..16 PDL HMMA.16816 (220+ GB/s)!
 inline cudaError_t launch_wht16_nvfp4_fused_v10(
     const Wht16Nvfp4Weight& W,
     const __nv_bfloat16*    X_bf16,
@@ -1734,7 +1734,7 @@ inline cudaError_t launch_wht16_nvfp4_fused_v10(
     cudaStream_t            stream = nullptr,
     float                   x_prescale = kWht16DefaultXPrescale)
 {
-    if (M <= 0 || M > 12 || !W.w_e2m1 || !W.s_ue4m3 || !X_bf16 || !Y || (W.K & 255) != 0) {
+    if (M <= 0 || M > 16 || !W.w_e2m1 || !W.s_ue4m3 || !X_bf16 || !Y || (W.K & 255) != 0) {
         return cudaErrorInvalidValue;
     }
     const float eff_gscale  = W.global_scale * (1.0f / x_prescale);
@@ -2093,7 +2093,7 @@ __global__ void __launch_bounds__(N_WARPS * K_WARPS * 32, (N_WARPS == 4 ? 1 : 2)
     }
 }
 
-// Host launcher: Zero-Prep High-BW MXFP8 HMMA for GDP `wo` [3072, 1536] & FP8 `shared_w1` [4096, 3072] (M = 1..12)
+// Host launcher: Zero-Prep High-BW MXFP8 HMMA for GDP `wo` [3072, 1536] & FP8 `shared_w1` [4096, 3072] (M = 1..16)
 template <typename OutT = __nv_bfloat16>
 inline cudaError_t launch_gdp_wo_fp8_v10(
     const uint8_t*       W_fp8,
@@ -2107,7 +2107,7 @@ inline cudaError_t launch_gdp_wo_fp8_v10(
     bool                 enable_pdl = false,
     cudaStream_t         stream = nullptr)
 {
-    if (M <= 0 || M > 12 || N <= 0 || K <= 0 || (K & 63) != 0 || !W_fp8 || !S_ue8m0 || !X_bf16 || !Y) {
+    if (M <= 0 || M > 16 || N <= 0 || K <= 0 || (K & 63) != 0 || !W_fp8 || !S_ue8m0 || !X_bf16 || !Y) {
         return cudaErrorInvalidValue;
     }
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -2419,7 +2419,7 @@ __global__ void __launch_bounds__(N_WARPS * K_WARPS * 32, (N_WARPS == 4 ? 1 : 2)
     }
 }
 
-// Host launcher: Fused `RMSNormGated(y_pre_norm, z_gate, o_norm_w)` + `wo` MXFP8 HMMA (M = 1..12, ZERO Cluster DSMEM!)
+// Host launcher: Fused `RMSNormGated(y_pre_norm, z_gate, o_norm_w)` + `wo` MXFP8 HMMA (M = 1..16, ZERO Cluster DSMEM!)
 template <typename OutT = __nv_bfloat16>
 inline cudaError_t launch_gdp_onorm_gated_wo_fp8_v10(
     const uint8_t*       W_fp8,
@@ -2437,7 +2437,7 @@ inline cudaError_t launch_gdp_onorm_gated_wo_fp8_v10(
     bool                 enable_pdl  = false,
     cudaStream_t         stream      = nullptr)
 {
-    if (M <= 0 || M > 12 || N <= 0 || K <= 0 || (K & 63) != 0 ||
+    if (M <= 0 || M > 16 || N <= 0 || K <= 0 || (K & 63) != 0 ||
         !W_fp8 || !S_ue8m0 || !y_pre_norm || !qkvz || !o_norm_w || !Y) {
         return cudaErrorInvalidValue;
     }
@@ -2783,7 +2783,7 @@ inline cudaError_t launch_dsa_wqkv_idx_fused_v10(
     bool                 enable_pdl = false,
     cudaStream_t         stream     = nullptr)
 {
-    if (M <= 0 || M > 12 || N_qkv <= 0 || K <= 0 || (K & 63) != 0 ||
+    if (M <= 0 || M > 16 || N_qkv <= 0 || K <= 0 || (K & 63) != 0 ||
         !W_qkv_fp8 || !S_qkv_ue8 || !X_bf16 || !Y_q_or_qkv) {
         return cudaErrorInvalidValue;
     }
@@ -3249,7 +3249,7 @@ __global__ void __launch_bounds__(N_WARPS * 32, 1) shared_w2_colsparse_fp8_m4_12
     }
 }
 
-// Host launcher: N_TILE=64 256-Bit 2-Stage Pipelined Col-Sparse FP8 Tensor Core `shared_w2` (M = 1..12)
+// Host launcher: N_TILE=64 256-Bit 2-Stage Pipelined Col-Sparse FP8 Tensor Core `shared_w2` (M = 1..16)
 template <typename ActT = __nv_bfloat16, typename OutT = __nv_bfloat16>
 inline cudaError_t launch_shared_w2_colsparse_fp8_m4_12_v10(
     const DenseW2ColFp8& w,
@@ -3261,7 +3261,7 @@ inline cudaError_t launch_shared_w2_colsparse_fp8_m4_12_v10(
     bool                 enable_pdl = false,
     cudaStream_t         stream = nullptr)
 {
-    if (M <= 0 || M > 12 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
+    if (M <= 0 || M > 16 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
         !w.w_col_e4m3 || !w.s_col_ue8m0 || !h_mid || !out) {
         return cudaErrorInvalidValue;
     }
@@ -3768,7 +3768,7 @@ __global__ void __launch_bounds__(N_WARPS * 32, 1) shared_w2_colsparse_fp8_tilem
     }
 }
 
-// Host launcher: CTA-Tile-Major Col-Sparse FP8 Tensor Core `shared_w2` (M = 1..12, 0 extra VRAM!)
+// Host launcher: CTA-Tile-Major Col-Sparse FP8 Tensor Core `shared_w2` (M = 1..16, 0 extra VRAM!)
 // NOTE: `w` MUST be in tile-major layout (`[D/64, H, 64]` + `[D/64, H, 2]`) via
 //       `pack_dense_w2_col_fp8_tilemajor*` or `repack_dense_w2_col_fp8_to_tilemajor`.
 template <typename ActT = __nv_bfloat16, typename OutT = __nv_bfloat16>
@@ -3782,7 +3782,7 @@ inline cudaError_t launch_shared_w2_colsparse_fp8_tilemajor_m4_12_v10(
     bool                 enable_pdl = false,
     cudaStream_t         stream = nullptr)
 {
-    if (M <= 0 || M > 12 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
+    if (M <= 0 || M > 16 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
         !w.w_col_e4m3 || !w.s_col_ue8m0 || !h_mid || !out) {
         return cudaErrorInvalidValue;
     }

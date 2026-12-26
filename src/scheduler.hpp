@@ -18,7 +18,7 @@
 namespace chonk {
 
 static constexpr int32_t kDefaultMaxBatch = 4;
-static constexpr int32_t kDefaultPrefillChunkTokens = 4096;
+static constexpr int32_t kDefaultPrefillChunkTokens = 16384;
 
 // Per-slot state passed into IBatchBackend::step_batch() on every decode iteration.
 struct SlotDescriptor {

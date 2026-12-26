@@ -4146,7 +4146,7 @@ __global__ void __launch_bounds__(N_WARPS * 32, 1) dense_w2_colsparse_nvfp4_tile
     }
 }
 
-// Host launcher: Zero-Atomic CTA-Tile-Major Col-Sparse NVFP4 `DenseW2ColNvfp4` (M = 1..12, PDL-ready!)
+// Host launcher: Zero-Atomic CTA-Tile-Major Col-Sparse NVFP4 `DenseW2ColNvfp4` (M = 1..16, PDL-ready!)
 // NOTE: `w` MUST be in tile-major layout (via `pack_dense_w2_col_nvfp4_tilemajor*` or `repack_dense_w2_col_nvfp4_to_tilemajor`).
 template <typename ActT = __nv_bfloat16, typename OutT = __nv_bfloat16>
 inline cudaError_t launch_dense_w2_colsparse_nvfp4_tilemajor_m4_12_v10(
@@ -4159,7 +4159,7 @@ inline cudaError_t launch_dense_w2_colsparse_nvfp4_tilemajor_m4_12_v10(
     bool                   enable_pdl = false,
     cudaStream_t           stream = nullptr)
 {
-    if (M <= 0 || M > 12 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
+    if (M <= 0 || M > 16 || w.H <= 0 || w.D <= 0 || (w.D & 63) != 0 ||
         !w.w_col_e2m1 || !w.s_col_ue4m3 || !h_mid || !out) {
         return cudaErrorInvalidValue;
     }
