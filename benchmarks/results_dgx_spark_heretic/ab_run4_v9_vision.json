@@ -1,0 +1,72 @@
+{
+  "label": "run4_v9_lossless",
+  "mem_start_mib": 48509,
+  "vision_single": {
+    "status": 200,
+    "elapsed_s": 5.28,
+    "prompt_tokens": 419,
+    "completion_tokens": 493,
+    "ocr_hits": [
+      "Watchdog",
+      "自癒報告",
+      "65a9",
+      "Qwen4",
+      "Basalt",
+      "v0.7.1",
+      "DFlash2-TC-v1",
+      "10:30 PM",
+      "Menu",
+      "Message"
+    ],
+    "ocr_misses": [],
+    "pass": true,
+    "text": "常已自動重啟恢復 ✅\"。可以按两行抄写。底部 Menu Message 也许不需要，但包含更完整。不要添加解释。确保 \"DFlash2\" 大写 D F? 图中 DFlash2-TC-v1。是 \"DFlash2-TC-v1\"。Qwen4。Basalt。时间 10:30 PM。最终简洁。Watchdog 自癒報告： 65a9 主力 Qwen4 (Basalt  \nv0.7.1 + Vision + DFlash2-TC-v1) 異常已自動重啟恢復 ✅\n\n10:30 PM\n\nMenu  \nMessage",
+    "reasoning_chars": 603
+  },
+  "vision_adjacent_2": {
+    "status": 200,
+    "elapsed_s": 1.4,
+    "prompt_tokens": 797,
+    "completion_tokens": 67,
+    "pass": true,
+    "text": "相同，兩張圖片沒有可見差異。"
+  },
+  "vision_two_different": {
+    "status": 200,
+    "elapsed_s": 4.18,
+    "prompt_tokens": 501,
+    "has_circle": true,
+    "has_shot": false,
+    "pass": false,
+    "text": "- **第一張圖**：背景為**藍色**，中央是一個**紅色圓形**。\n- **第二張圖**：標題文字為「**Watchdog 自癒報告：65a9 主力 Qwen4 (Basalt v0.7.1 + Vision + DFlash2-TC-v1) 異常已自動重啟恢復**」，右側有綠色對勾；時間"
+  },
+  "oc_vision_ocr": {
+    "status": 200,
+    "elapsed_s": 3.45,
+    "prompt_tokens": 419,
+    "ocr_hits": [
+      "Watchdog",
+      "自癒報告",
+      "65a9",
+      "Qwen4",
+      "Basalt",
+      "v0.7.1",
+      "DFlash2-TC-v1",
+      "10:30 PM",
+      "Menu",
+      "Message"
+    ],
+    "ocr_misses": [],
+    "pass": true,
+    "text": "Watchdog 自癒報告：65a9 主力 Qwen4 (Basalt  \nv0.7.1 + Vision + DFlash2-TC-v1) 異常已自動重啟恢復 ✅\n\n10:30 PM\n\nMenu\n\nMessage"
+  },
+  "post_vision_decode": {
+    "status": 200,
+    "ctok": 512,
+    "total_s": 6.96,
+    "decode_tps": 75.13,
+    "mem_avail_mib": 48232
+  },
+  "mem_end_mib": 48230,
+  "all_vision_passed": false
+}

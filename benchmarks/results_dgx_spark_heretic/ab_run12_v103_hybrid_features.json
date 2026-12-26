@@ -1,0 +1,43 @@
+{
+  "tokenize": {
+    "status": 200,
+    "resp": {
+      "tokens": [
+        1,
+        23367,
+        14009,
+        1163,
+        121206,
+        174421,
+        137024,
+        209740,
+        100035,
+        2681,
+        1160,
+        1189,
+        1237,
+        1186,
+        1128
+      ],
+      "count": 15,
+      "max_model_len": 262144
+    }
+  },
+  "completions_echo_lp": {
+    "status": 200,
+    "text": "Hello world!\n\n",
+    "token_logprobs": [
+      null,
+      -9.387352,
+      -6.195497,
+      -1.105399
+    ],
+    "tokens": [
+      "<s>",
+      "Hello",
+      " world",
+      "!\n\n"
+    ]
+  },
+  "post_87k_mem_avail_gib": 25.25
+}
