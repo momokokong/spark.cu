@@ -367,7 +367,7 @@ Prebuilt binary & launch script: [`momokokong/NemoChonk-Nano-95B-Heretic-spark-c
 1. **`Tier-1-zhTW`（詞表子分層重排）**：將繁體／共用 CJK＋CJK 標點＋Emoji＋partial UTF-8 前置至 `Tier-1`，西方拉丁與簡體專屬 token 移至 `Tier-2`（仍保留完整 `Band-0 = 156,125`、`0.0000` trunk KL）；`Tier-1` 掃描列數自 **`63,488 → 42,752`（`-32.7%`）**。
 2. **`--zh-tw-bias -3.0`（原生靜態軟偏置）**：由 [`tools/gen_zh_tw_tables.py`](../tools/gen_zh_tw_tables.py) 依據 OpenCC `STCharacters`/`TSCharacters` 產生 [`src/zh_tw_tables.hpp`](../src/zh_tw_tables.hpp)（保護所有 Big5 台灣合法用字），於啟動時載入 **`5,203` 個簡體專屬 token（`-3.00`）＋ `17` 個大陸專屬 IT 詞組（`-1.50`）**（僅 **`1.00 MiB` VRAM**），於全部 `23/23` 處 FP8 rescore 核心內聯施加；**僅在 `allow_shortlist=true` 時生效**（日／韓／阿拉伯／西里爾語系自動零幹擾）。
 
-- **Binary**: `spark-cu-v10.5.1-zhtw-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `16M`, SHA-256 `a3c38da42473d41470c355cce7d65c24ed84ded2e034f8b88dcd0a6251ab0cec`)
+- **Binary**: `spark-cu-v10.5.1-zhtw-visfix-cjk-aarch64-sm121a-cu131` (`CUDA 13.1.115`, `sm_121a`, `16M`, SHA-256 `f1e20a7d65b1615aeb64eb2840d51fc5a3cb4079aba8a4a2619f593996afac62`, includes upstream **PR `#16` / `727ecd9`** fixing `T == 64` MXFP8 prefill guard regression `#14`)
 
 | Benchmark (1× DGX Spark `GB10`, `v10-crown`) | `v10.5.1-hybrid` (Run 13) | 純 `Tier-1-zhTW` (Run 15) | **`v10.5.1-zhtw` (Run 16 🏆)** | `Run 16` vs `Run 13` |
 |---|---:|---:|---:|---:|
