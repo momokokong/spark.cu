@@ -6336,7 +6336,7 @@ void NemoChonkEngine::run_ffn_pair(
         }
     }
     // V10.4 Wave 6A: Fused Clamped-ReLU^2 -> 128x4 Swizzled MXFP8 + Native CUDA 13 cublasLt (28x Shared W2 & Dense W2)!
-    if (opts_.use_prefill_v8 && M >= 64 && w2.dtype == WeightDType::FP8 &&
+    if (opts_.use_prefill_v8 && M > 64 && w2.dtype == WeightDType::FP8 &&
         d_qmma_x_e4m3_ != nullptr) {
         const int M_pad = ((M + 15) & ~15);
         if (M_pad <= max_batch_tokens_) {
@@ -6551,7 +6551,7 @@ void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16*
             }
             const int M_pad = ((T + 15) & ~15);
             const bool fuse_wo_mxfp8 = opts_.use_prefill_v8 && !use_fitq_wo &&
-                                       w.wo.dtype == WeightDType::FP8 && T >= 64 &&
+                                       w.wo.dtype == WeightDType::FP8 && T > 64 &&
                                        (M_pad <= max_batch_tokens_) &&
                                        (w.wo.out_dim & 31) == 0 && (w.wo.in_dim & 127) == 0 &&
                                        d_qmma_x_e4m3_ != nullptr && d_qmma_x_sf_T_ != nullptr && d_qmma_w_sf_T_ != nullptr;
@@ -7171,7 +7171,7 @@ void NemoChonkEngine::run_dsa(
             if (!use_dsa_qkv_idx_fused) {
                 run_linear(w.idx_weights_proj, x_iq, w_iq, iq_T, false, (iq_off == 0) && can_reuse_dsa_x);
             }
-            if (opts_.use_prefill_v8 && iq_T >= 64 && (iq_T & 15) == 0 && w.idx_wq_b.dtype == WeightDType::FP8 &&
+            if (opts_.use_prefill_v8 && iq_T > 64 && (iq_T & 15) == 0 && w.idx_wq_b.dtype == WeightDType::FP8 &&
                 d_qmma_x_e4m3_ != nullptr) {
                 bool idx_q_done = false;
                 if (auto* mxfp8 = static_cast<CublasLtMxfp8Context*>(ensure_mxfp8_prefill_ctx())) {
@@ -8951,11 +8951,11 @@ void NemoChonkEngine::run_trunk_body_on_stream(
     const bool do_dual_stream = opts_.dual_stream_moe && !tap && (T <= 64) &&
                                 (gdp_stream_ != nullptr) && (ev_moe_fork_ != nullptr) && (ev_moe_join_ != nullptr);
     const int wr_qmma_pad = ((T + 15) & ~15);
-    auto* mxfp8_wr = (use_i8_wr && opts_.use_prefill_v8 && T >= 64 && wr_qmma_pad <= max_batch_tokens_)
+    auto* mxfp8_wr = (use_i8_wr && opts_.use_prefill_v8 && T > 64 && wr_qmma_pad <= max_batch_tokens_)
                          ? static_cast<CublasLtMxfp8Context*>(ensure_mxfp8_prefill_ctx())
                          : nullptr;
     const bool use_wr_sf_swiz = (mxfp8_wr != nullptr && mxfp8_wr->x_sf_swiz_buf() != nullptr);
-    const bool can_wr_qmma = use_i8_wr && opts_.use_prefill_v8 && (T >= 64) &&
+    const bool can_wr_qmma = use_i8_wr && opts_.use_prefill_v8 && (T > 64) &&
                              (wr_qmma_pad <= max_batch_tokens_) && ((cfg_.dim & 127) == 0) &&
                              d_qmma_x_e4m3_ != nullptr &&
                              (use_wr_sf_swiz || (d_qmma_x_sf_T_ != nullptr && d_qmma_w_sf_T_ != nullptr));
@@ -17256,7 +17256,7 @@ void NemoChonkEngine::run_profile_prefill(int T) {
             __nv_bfloat16* y_sub       = d_mix_out_ + static_cast<size_t>(off) * cfg_.dim;
             const int M_pad = ((sub_T + 15) & ~15);
             const bool fuse_wo_mxfp8 = opts_.use_prefill_v8 && opts_.use_gdp_v8 &&
-                                       gw.wo.dtype == WeightDType::FP8 && sub_T >= 64 &&
+                                       gw.wo.dtype == WeightDType::FP8 && sub_T > 64 &&
                                        (M_pad <= max_batch_tokens_) &&
                                        (gw.wo.out_dim & 31) == 0 && (gw.wo.in_dim & 127) == 0 &&
                                        d_qmma_x_e4m3_ != nullptr && d_qmma_x_sf_T_ != nullptr && d_qmma_w_sf_T_ != nullptr;
