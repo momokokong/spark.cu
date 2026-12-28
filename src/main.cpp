@@ -10,6 +10,7 @@
 #include "vision.hpp"
 #include "prefix_plan.hpp"
 #include "cpu_affinity.hpp"
+#include "zh_tw_tables.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -264,14 +265,20 @@ static const char* moe_quant_mode_str(chonk::MoeQuantMode m) {
     }
 }
 
-// Returns true if token is Special, ASCII, Latin-1/Latin-Extended-A/B (French/Portuguese/Spanish/German/
-// Italian/Polish/Nordic: é è ç ã ñ ü ß œ æ ...), or common UTF-8 punctuation (— – ’ “ ” … €).
-// Covers 141,143 / 262,144 Tekken v15 tokens in Band 0; all remaining Unicode (CJK/Cyrillic/Arabic/Emoji)
-// lives in Band 1 of the full-262K W2 head so NO language ever falls back to slow INT4 LM head!
-static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
-    if (id < tok.num_special_tokens()) return true;
+// Wave 7B + Tier-1-zhTW Band-0 reordering for 3-Tier FR-Spec 32K:
+//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K draft shortlist
+//   1 = Tier-1-zhTW: Traditional/shared CJK (ZERO Simplified-only codepoints!) + CJK Punct /
+//       Fullwidth / Bopomofo / Symbols / Emoji / single raw byte >= 0x80 / partial UTF-8 pieces
+//   2 = Tier-2 (still in Band-0!): Western Latin + Extended Latin + Simplified-only CJK tokens
+//  -1 = Band-1 Other UTF-8 (Japanese Kana, Korean Hangul, Cyrillic, Arabic, Indic -> full-262K fallback!)
+static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return 0;
     std::string_view sv = tok.token_bytes(id, false);
     const size_t n = sv.size();
+    if (n == 0) return 0;
+    if (n == 1) return (static_cast<unsigned char>(sv[0]) < 0x80u) ? 0 : 1;
+    bool has_t1 = false;
+    bool has_t2 = false;
     for (size_t i = 0; i < n; ) {
         const unsigned char b0 = static_cast<unsigned char>(sv[i]);
         if (b0 < 0x80u) {
@@ -280,24 +287,75 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
         }
         if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 1 : -1;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
-            if (cp >= 0x0080u && cp <= 0x024Fu) { i += 2; continue; }
-            return false;
+            if (cp >= 0x0080u && cp <= 0x024Fu) {
+                has_t2 = true; i += 2; continue;
+            }
+            return -1;
         }
         if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
             const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
                                  (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
                                  static_cast<uint32_t>(b2 & 0x3Fu));
+            if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
             if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
-            return false;
+            if ((cp >= 0x2100u && cp <= 0x27BFu) || (cp >= 0x2900u && cp <= 0x2BFFu) ||
+                (cp >= 0x2E80u && cp <= 0x2FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
+                (cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                (cp >= 0xFE00u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
+                if (chonk::is_simp_only_codepoint(cp)) {
+                    has_t2 = true;
+                } else {
+                    has_t1 = true;
+                }
+                i += 3; continue;
+            }
+            return -1;
         }
-        return false;
+        if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b3 & 0x3Fu));
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
+            if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
+                has_t1 = true; i += 4; continue;
+            }
+            return -1;
+        }
+        if (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) {
+            has_t1 = true;
+            ++i;
+            continue;
+        }
+        return -1;
     }
-    return true;
+    if (has_t2) return 2;
+    if (has_t1) return 1;
+    return 0;
+}
+
+static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    return classify_band0_token(tok, id) >= 0;
 }
 
 // V10.4: Prompt-level Band-0 eligibility check — detects both raw non-ASCII UTF-8 tokens
@@ -340,50 +398,77 @@ static bool prompt_allows_shortlist(const chonk::TekkenTokenizer& tok, const std
     return true;
 }
 
-// Wave 7B: Classify Band-0 tokens into 3 frequency tiers for FR-Spec + automatic Western-Latin expansion:
-//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K/24K draft shortlist
-//   1 = Tier-1 Western Latin (é è ê ç à ô œ ã õ á í ó ú ñ ü ß ...) -> front-loaded right after Tier-0!
-//   2 = Tier-2 Extended Latin (0x0100..0x024F minus œ/Œ)
-//  -1 = Band-1 Non-Latin UTF-8 (CJK / Cyrillic / Arabic / Emoji)
-static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
-    if (id < tok.num_special_tokens()) return 0;
+static bool token_has_cjk(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return false;
     std::string_view sv = tok.token_bytes(id, false);
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(sv.data());
     const size_t n = sv.size();
-    bool has_west = false;
-    bool has_ext = false;
-    for (size_t i = 0; i < n; ) {
-        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
-        if (b0 < 0x80u) {
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = p[i];
+        if (cp < 0x80u) {
+            ++i;
+            continue;
+        } else if ((cp & 0xE0u) == 0xC0u && i + 1 < n) {
+            cp = ((cp & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+            i += 2;
+        } else if ((cp & 0xF0u) == 0xE0u && i + 2 < n) {
+            cp = ((cp & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+            i += 3;
+        } else if ((cp & 0xF8u) == 0xF0u && i + 3 < n) {
+            cp = ((cp & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) |
+                 ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+            i += 4;
+        } else {
             ++i;
             continue;
         }
-        if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) return -1;
-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
-            if ((cp >= 0x0080u && cp <= 0x00FFu) || cp == 0x0152u || cp == 0x0153u) {
-                has_west = true; i += 2; continue;
-            }
-            if (cp >= 0x0100u && cp <= 0x024Fu) {
-                has_ext = true; i += 2; continue;
-            }
-            return -1;
+        if ((cp >= 0x4E00u && cp <= 0x9FFFu) ||
+            (cp >= 0x3400u && cp <= 0x4DBFu) ||
+            (cp >= 0xF900u && cp <= 0xFAFFu) ||
+            (cp >= 0x3000u && cp <= 0x303Fu) ||
+            (cp >= 0xFF00u && cp <= 0xFFEFu)) {
+            return true;
         }
-        if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return -1;
-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
-                                 static_cast<uint32_t>(b2 & 0x3Fu));
-            if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
-            return -1;
-        }
-        return -1;
     }
-    if (has_ext) return 2;
-    if (has_west) return 1;
-    return 0;
+    return false;
+}
+
+static bool token_is_struct(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return false;
+    std::string_view sv = tok.token_bytes(id, false);
+    if (sv.empty()) return false;
+    for (unsigned char c : sv) {
+        if (c >= 0x80u) return false;
+    }
+    for (char c : sv) {
+        if (c == '{' || c == '}' || c == '[' || c == ']' ||
+            c == ',' || c == '|' || c == ';') {
+            return true;
+        }
+    }
+    if (sv.find("\":") != std::string_view::npos ||
+        sv.find("```") != std::string_view::npos ||
+        sv.find("</") != std::string_view::npos ||
+        sv.find("/>") != std::string_view::npos ||
+        sv.find("def ") != std::string_view::npos ||
+        sv.find("class ") != std::string_view::npos ||
+        sv.find("return") != std::string_view::npos ||
+        sv.find("import ") != std::string_view::npos ||
+        sv.find("SELECT") != std::string_view::npos ||
+        sv.find("FROM") != std::string_view::npos ||
+        sv.find("WHERE") != std::string_view::npos ||
+        sv.find("  ") != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
+
+static bool prompt_has_cjk(const chonk::TekkenTokenizer& tok, const std::vector<int32_t>& ids) {
+    for (int32_t id : ids) {
+        if (token_has_cjk(tok, id)) return true;
+    }
+    return false;
 }
 
 static std::vector<int32_t> build_tiered_vocab_shortlist(
@@ -428,9 +513,9 @@ static std::vector<int32_t> build_tiered_vocab_shortlist(
     // [0 .. v_t0): 28 active specials + top pure-ASCII + typographic punct in Tekken BPE merge-rank order
     ids.insert(ids.end(), active_spec.begin(), active_spec.end());
     ids.insert(ids.end(), tier0_ascii.begin(), tier0_ascii.begin() + take_t0);
-    // [v_t0 .. out_latin_tier_size): ALL ~14.8K Western-Latin accented tokens + next ASCII padded to 256-aligned boundary!
+    // [v_t0 .. out_latin_tier_size): ALL Tier-1-zhTW tokens (Trad/shared CJK + Emoji + partial UTF-8), 256-aligned!
     ids.insert(ids.end(), tier1_west.begin(), tier1_west.end());
-    const int lat_target = ((static_cast<int>(ids.size()) + 1536 + 255) & ~255);
+    const int lat_target = ((static_cast<int>(ids.size()) + 255) & ~255);
     int take_lat_extra = std::min(static_cast<int>(tier0_ascii.size()) - take_t0,
                                   std::max(0, lat_target - static_cast<int>(ids.size())));
     ids.insert(ids.end(), tier0_ascii.begin() + take_t0, tier0_ascii.begin() + take_t0 + take_lat_extra);
@@ -1291,6 +1376,7 @@ public:
 
             bool prompt_ascii = prompt_allows_shortlist(tok_, prompt_ids);
             ss.allow_shortlist = prompt_ascii;
+            ss.prompt_has_cjk = prompt_has_cjk(tok_, prompt_ids);
             ss.dflash_pending_ingest = 0;
             eng_.update_slot_draft_context(slot_id, prompt_ids.data(), T_full);
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
@@ -1547,6 +1633,7 @@ public:
                     }
                     bool prompt_ascii = prompt_allows_shortlist(tok_, pids);
                     ss.allow_shortlist = prompt_ascii;
+                    ss.prompt_has_cjk = prompt_has_cjk(tok_, pids);
                     ss.dflash_pending_ingest = 0;
                     eng_.update_slot_draft_context(s, pids.data(), static_cast<int>(pids.size()));
                     eng_.update_slot_draft_context(s, &first_tok, 1);
@@ -1758,6 +1845,7 @@ public:
             // Track whether prompt is Band-0 eligible (no non-Latin UTF-8 or \uXXXX escapes -> fast MTP/DFlash shortlist; trunk always 262K!)
             bool prompt_ascii = prompt_allows_shortlist(tok_, eff_ids);
             ss.allow_shortlist = prompt_ascii;
+            ss.prompt_has_cjk = prompt_has_cjk(tok_, eff_ids);
             ss.dflash_pending_ingest = 0;
             eng_.update_slot_draft_context(slot_id, eff_ids.data(), static_cast<int>(eff_ids.size()));
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
@@ -2141,11 +2229,13 @@ public:
                 const char* e = std::getenv("SPARK_HYBRID_DFLASH");
                 return !(e && std::atoi(e) == 0);
             }();
+            const bool eagle3_c1_avail = (sd.sampling.temperature <= 0.0f)
+                ? (eng_.options().v10_dyn_morph && eng_.options().spec_tree_nodes == 0 &&
+                   !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2)
+                : (eng_.options().use_gpu_leviathan && !eng_.options().bushy_tree5 &&
+                   (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph || default_stoch_tree5_));
             const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
-                                        mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
-                                        sd.sampling.temperature <= 0.0f &&
-                                        eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
-                                        eng_.options().max_mtp_depth < 2);
+                                        mtp_depth_ >= 3 && eagle3_c1_avail);
             const int df_target_B = (!df_fixed_block && df_B_cfg >= 12) ? ss.dflash_cur_block : df_B_cfg;
             const int df_B = std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
             if ((!hybrid_dflash || ss.prefer_dflash) && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
@@ -2219,19 +2309,23 @@ public:
                     for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
                     ++ss.dflash_rounds_in_burst;
                     bool demote_df = false;
-                    if (ss.dflash_probe_rounds > 0) {
+                    const bool cjk_prose_now = is_cjk_prose_mode(ss);
+                    if (cjk_prose_now) {
+                        demote_df = true;
+                        ss.dflash_cooldown = 16;
+                    } else if (ss.dflash_probe_rounds > 0) {
                         --ss.dflash_probe_rounds;
                         ss.dflash_probe_acc += n_acc;
-                        // Round 1 abort on clear low-acc prose (n_acc <= 1); Round 2 abort if 2-round sum <= 5!
-                        if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 1) ||
-                            (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 5)) {
+                        // Fast Round-1 abort on low-acc prose (n_acc <= 2); Round-2 abort if 2-round sum <= 6!
+                        if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 2) ||
+                            (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 6)) {
                             demote_df = true;
-                            ss.dflash_cooldown = 10;
+                            ss.dflash_cooldown = 16;
                         }
                     } else if (n_acc <= 3) {
                         if (++ss.dflash_low_streak >= 2 && ss.dflash_ema_acc < 3.8f) {
                             demote_df = true;
-                            ss.dflash_cooldown = 8;
+                            ss.dflash_cooldown = 12;
                         }
                     } else {
                         ss.dflash_low_streak = 0;
@@ -2248,6 +2342,7 @@ public:
                         ss.dflash_probe_rounds = 0;
                         ss.dflash_probe_acc = 0;
                         ss.dflash_rounds_in_burst = 0;
+                        ++ss.dflash_demotions;
                     }
                 } else {
                     // Mark MTP KV behind; Dynamic Tail MTP Re-Promotion seamlessly re-enables MTP if B grows later!
@@ -2258,6 +2353,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
+                update_slot_lang_window(ss, tok_, emitted, n_emit);
                 ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
@@ -2463,6 +2559,18 @@ public:
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
                 const int max_rem = effective_max_emit_tokens(sd);
+                if (ss.dflash_pending_ingest > 0 &&
+                    eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                    if (ss.dflash_staged_taps > 0) {
+                        eng_.dflash_flush_staged_taps(
+                            sd.slot_id, ss.dflash_staged_taps,
+                            sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+                        ss.dflash_staged_taps = 0;
+                    }
+                    eng_.dflash_ingest_from_last_taps(
+                        sd.slot_id, ss.dflash_pending_ingest, sd.kv_pos - ss.dflash_pending_ingest);
+                    ss.dflash_pending_ingest = 0;
+                }
                 int32_t verify_toks[5] = {};
                 int32_t emitted[5] = {};
                 bool alt_won = false;
@@ -2484,6 +2592,42 @@ public:
                 if (alt_won && n_emit >= 2) {
                     eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, 4);
                 }
+                if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                    const int alt_r = (alt_won && n_emit >= 2) ? 4 : -1;
+                    eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps, alt_r);
+                    ss.dflash_staged_taps += n_emit;
+                    ss.dflash_pending_ingest = 0;
+                    bool promote_df = false;
+                    const bool cjk_prose = is_cjk_prose_mode(ss);
+                    const bool struct_burst = (ss.recent_total_toks >= 8) &&
+                                              (ss.recent_struct_toks * 5 >= ss.recent_total_toks);
+                    if (ss.dflash_cooldown > 0) {
+                        --ss.dflash_cooldown;
+                        ss.eagle_high_streak = 0;
+                    } else if (cjk_prose || !struct_burst) {
+                        ss.eagle_high_streak = 0;
+                    } else if (n_acc >= 3) {
+                        if (++ss.eagle_high_streak >= 3) promote_df = true;
+                    } else {
+                        ss.eagle_high_streak = 0;
+                    }
+                    if (promote_df || ss.dflash_staged_taps >= 512) {
+                        eng_.dflash_flush_staged_taps(
+                            sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
+                        ss.dflash_staged_taps = 0;
+                    }
+                    if (promote_df) {
+                        ss.prefer_dflash = true;
+                        ss.dflash_cur_block = std::min(8, eng_.dflash_block_size());
+                        ss.dflash_ema_acc = 4.5f;
+                        ss.eagle_high_streak = 0;
+                        ss.dflash_low_streak = 0;
+                        ss.dflash_probe_rounds = 2;
+                        ss.dflash_probe_acc = 0;
+                        ss.dflash_rounds_in_burst = 0;
+                        ++ss.dflash_promotions;
+                    }
+                }
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
                     const int32_t fed = (j == 0) ? verify_toks[0] : (alt_won ? verify_toks[4] : verify_toks[j]);
@@ -2492,6 +2636,8 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
+                update_slot_lang_window(ss, tok_, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2596,12 +2742,16 @@ public:
                     ss.dflash_staged_taps += n_emit;
                     ss.dflash_pending_ingest = 0;
                     bool promote_df = false;
+                    const bool cjk_prose = is_cjk_prose_mode(ss);
                     if (ss.dflash_cooldown > 0) {
                         --ss.dflash_cooldown;
                         ss.eagle_high_streak = 0;
+                    } else if (cjk_prose) {
+                        ss.eagle_high_streak = 0;
+                    } else if (n_acc >= 8) {
+                        promote_df = true; // Chain-11 hit on structured/repetitive burst!
                     } else if (n_acc >= 6) {
-                        promote_df = true;
-                        ss.dflash_ema_acc = 5.5f;
+                        if (++ss.eagle_high_streak >= 2) promote_df = true;
                     } else {
                         ss.eagle_high_streak = 0;
                     }
@@ -2612,12 +2762,16 @@ public:
                     }
                     if (promote_df) {
                         ss.prefer_dflash = true;
-                        ss.dflash_cur_block = eng_.dflash_block_size();
+                        ss.dflash_cur_block = (n_acc >= 8 && !ss.prompt_has_cjk)
+                            ? eng_.dflash_block_size()
+                            : std::min(8, eng_.dflash_block_size());
+                        ss.dflash_ema_acc = 4.5f;
                         ss.eagle_high_streak = 0;
                         ss.dflash_low_streak = 0;
                         ss.dflash_probe_rounds = 2;
                         ss.dflash_probe_acc = 0;
                         ss.dflash_rounds_in_burst = 0;
+                        ++ss.dflash_promotions;
                     }
                 }
                 ss.mtp_pos += ss.n_sync;
@@ -2628,6 +2782,7 @@ public:
                     // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
+                update_slot_lang_window(ss, tok_, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -3215,6 +3370,16 @@ public:
             const size_t take = std::min<size_t>(n, 2048);
             chonk::HybridSuffixDrafter::feed_global(global_sam_, ss.processed_tokens.data() + (n - take), static_cast<int>(take));
         }
+        static const bool df_log_router = []() {
+            const char* e = std::getenv("SPARK_DF_LOG_ROUTER");
+            return (e && std::atoi(e) != 0);
+        }();
+        if (df_log_router && ss.active && (ss.dflash_promotions > 0 || ss.dflash_demotions > 0 || eng_.dflash_loaded())) {
+            std::printf("[DFlashRouter] slot=%d cjk=%d recent_cjk=%d/%d recent_struct=%d/%d promotions=%d demotions=%d\n",
+                        slot_id, int(ss.prompt_has_cjk), ss.recent_cjk_toks, ss.recent_total_toks,
+                        ss.recent_struct_toks, ss.recent_total_toks, ss.dflash_promotions, ss.dflash_demotions);
+            std::fflush(stdout);
+        }
         const int proc_len = static_cast<int>(ss.processed_tokens.size());
         // Wave 5E (Specialist 5): Skip short end-of-gen snapshots under high concurrency (load_hint >= 4 && proc_len < 512)
         const bool skip_short_burst_snap = (load_hint_ >= 4 && proc_len < 512);
@@ -3370,6 +3535,12 @@ private:
         int dflash_probe_acc = 0;
         int dflash_rounds_in_burst = 0;
         int dflash_cooldown = 0;
+        bool prompt_has_cjk = false;
+        int recent_cjk_toks = 0;
+        int recent_struct_toks = 0;
+        int recent_total_toks = 0;
+        int dflash_promotions = 0;
+        int dflash_demotions = 0;
         int n_sync = 0;
         int last_hidden_row = 0;
         int last_snapped_len = 0;
@@ -3392,7 +3563,7 @@ private:
             dflash_staged_taps = 0;
             static const bool df_start_on = []() {
                 const char* e = std::getenv("SPARK_HYBRID_START_DFLASH");
-                return !(e && std::atoi(e) == 0);
+                return (e && std::atoi(e) != 0);
             }();
             dflash_cur_block = df_start_on ? 16 : 8;
             dflash_ema_acc = df_start_on ? 5.5f : 3.5f;
@@ -3403,6 +3574,12 @@ private:
             dflash_probe_acc = 0;
             dflash_rounds_in_burst = 0;
             dflash_cooldown = 0;
+            prompt_has_cjk = false;
+            recent_cjk_toks = 0;
+            recent_struct_toks = 0;
+            recent_total_toks = 0;
+            dflash_promotions = 0;
+            dflash_demotions = 0;
             n_sync = 0;
             last_hidden_row = 0;
             last_snapped_len = 0;
@@ -3421,6 +3598,34 @@ private:
             return key;
         }
     };
+
+    static void update_slot_lang_window(SlotRunState& ss, const chonk::TekkenTokenizer& tok, const int32_t* toks, int n) {
+        if (!toks || n <= 0) return;
+        for (int i = 0; i < n; ++i) {
+            if (token_has_cjk(tok, toks[i])) ++ss.recent_cjk_toks;
+            if (token_is_struct(tok, toks[i])) ++ss.recent_struct_toks;
+            ++ss.recent_total_toks;
+            if (ss.recent_total_toks >= 64) {
+                ss.recent_cjk_toks >>= 1;
+                ss.recent_struct_toks >>= 1;
+                ss.recent_total_toks >>= 1;
+            }
+        }
+    }
+
+    static bool is_cjk_prose_mode(const SlotRunState& ss) {
+        static const bool cjk_gate_on = []() {
+            const char* e = std::getenv("SPARK_DF_CJK_GATE");
+            return !(e && std::atoi(e) == 0);
+        }();
+        if (!cjk_gate_on) return false;
+        const bool cjk_active = (ss.recent_total_toks >= 8)
+            ? (ss.recent_cjk_toks * 5 >= ss.recent_total_toks)
+            : ss.prompt_has_cjk;
+        const bool struct_active = (ss.recent_total_toks >= 8) &&
+            (ss.recent_struct_toks * 4 >= ss.recent_total_toks);
+        return cjk_active && !struct_active;
+    }
 
     chonk::NemoChonkEngine& eng_;
     chonk::PixtralVisionEncoder* vision_;
@@ -3456,6 +3661,7 @@ int main(int argc, char** argv) {
     bool use_draft_shortlist = true;
     bool enable_vision = true;
     bool enable_think_guard = true;
+    float zh_tw_bias = 0.0f;
     std::string host = "0.0.0.0";
     int port = 8091;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
@@ -3850,6 +4056,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp-load") opts.load_mtp = false;
         else if (a == "--no-vision") enable_vision = false;
         else if (a == "--no-think-guard") enable_think_guard = false;
+        else if (a == "--zh-tw-bias" && i + 1 < argc) zh_tw_bias = std::stof(argv[++i]);
         else if (a == "--profile") profile_mode = true;
         else if (a == "--profile-prefill") profile_prefill_mode = true;
         else if (a == "--serve") serve_mode = true;
@@ -3921,6 +4128,24 @@ int main(int argc, char** argv) {
             if (use_draft_shortlist && opts.draft_head != chonk::DraftHeadMode::None) {
                 opts.draft_shortlist_ids = build_tiered_vocab_shortlist(
                     tokenizer, opts.draft_vocab_size, opts.draft_shortlist_band0_size, opts.draft_shortlist_latin_size);
+            }
+            if (zh_tw_bias != 0.0f) {
+                const int V_tok = tokenizer.vocab_size();
+                const int n_spec = tokenizer.num_special_tokens();
+                opts.static_logit_bias.assign(static_cast<size_t>(V_tok), 0.0f);
+                int n_simp = 0, n_phrase = 0;
+                for (int32_t id = n_spec; id < V_tok; ++id) {
+                    const int cls = chonk::classify_zh_tw_bias_token(tokenizer.token_bytes(id, false));
+                    if (cls == 2) {
+                        opts.static_logit_bias[id] = zh_tw_bias;
+                        ++n_simp;
+                    } else if (cls == 1) {
+                        opts.static_logit_bias[id] = 0.5f * zh_tw_bias;
+                        ++n_phrase;
+                    }
+                }
+                std::printf("[zh-TW Bias] Enabled: simp_char_bias=%.2f (%d tokens), cn_it_phrase_bias=%.2f (%d tokens)\n",
+                            zh_tw_bias, n_simp, 0.5f * zh_tw_bias, n_phrase);
             }
         } else if (serve_mode || !prompt_text.empty()) {
             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);
