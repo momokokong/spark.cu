@@ -1,0 +1,552 @@
+diff --git a/src/image_decode.hpp b/src/image_decode.hpp
+index ddbf78d..ae1e1cc 100644
+--- a/src/image_decode.hpp
++++ b/src/image_decode.hpp
+@@ -8141,7 +8141,8 @@ inline std::vector<int32_t> build_pixtral_placeholder_tokens(
+ }
+ 
+ // -----------------------------------------------------------------------------
+-// Exact OpenCV INTER_AREA separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
++// Exact OpenCV INTER_CUBIC separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
++// Matches mistral_common.tokens.tokenizers.image.transform_image (a = -0.75, clamped border)
+ // -----------------------------------------------------------------------------
+ namespace detail {
+ 
+@@ -8150,10 +8151,18 @@ struct AxisTap {
+     float weight;
+ };
+ 
+-// Build 1D OpenCV INTER_AREA resampling plan from src_len -> dst_len
+-inline void build_inter_area_1d(int src_len, int dst_len,
+-                                std::vector<int>& offsets,
+-                                std::vector<AxisTap>& taps) {
++inline void cubic_weights_cv2(float x, float w[4]) {
++    constexpr float A = -0.75f;
++    w[0] = ((A * (x + 1.0f) - 5.0f * A) * (x + 1.0f) + 8.0f * A) * (x + 1.0f) - 4.0f * A;
++    w[1] = ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
++    w[2] = ((A + 2.0f) * (1.0f - x) - (A + 3.0f)) * (1.0f - x) * (1.0f - x) + 1.0f;
++    w[3] = 1.0f - w[0] - w[1] - w[2];
++}
++
++// Build 1D OpenCV INTER_CUBIC resampling plan from src_len -> dst_len
++inline void build_inter_cubic_1d(int src_len, int dst_len,
++                                 std::vector<int>& offsets,
++                                 std::vector<AxisTap>& taps) {
+     offsets.clear();
+     taps.clear();
+     offsets.reserve(static_cast<size_t>(dst_len) + 1);
+@@ -8168,55 +8177,25 @@ inline void build_inter_area_1d(int src_len, int dst_len,
+         return;
+     }
+ 
++    taps.reserve(static_cast<size_t>(dst_len) * 4u);
+     const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
+-    if (scale >= 1.0) {
+-        // Exact pixel-area overlap averaging (cv2.INTER_AREA downsampling)
+-        const double inv_scale = 1.0 / scale;
+-        for (int d = 0; d < dst_len; ++d) {
+-            const double fs1 = static_cast<double>(d) * scale;
+-            const double fs2 = fs1 + scale;
+-            const int s_start = std::max(0, static_cast<int>(std::floor(fs1)));
+-            const int s_end = std::min(src_len, static_cast<int>(std::ceil(fs2)));
+-            double wsum = 0.0;
+-            const size_t base = taps.size();
+-            for (int s = s_start; s < s_end; ++s) {
+-                const double ov = std::min(static_cast<double>(s + 1), fs2) -
+-                                  std::max(static_cast<double>(s), fs1);
+-                if (ov > 1e-12) {
+-                    const double w = ov * inv_scale;
+-                    taps.push_back({s, static_cast<float>(w)});
+-                    wsum += w;
+-                }
+-            }
+-            if (wsum > 0.0 && std::abs(wsum - 1.0) > 1e-6) {
+-                const float inv_w = static_cast<float>(1.0 / wsum);
+-                for (size_t k = base; k < taps.size(); ++k) taps[k].weight *= inv_w;
+-            }
+-            offsets.push_back(static_cast<int>(taps.size()));
+-        }
+-    } else {
+-        // OpenCV INTER_AREA upsampling (imgproc/src/resize.cpp exact formula)
+-        const double inv_scale = static_cast<double>(dst_len) / static_cast<double>(src_len);
+-        for (int d = 0; d < dst_len; ++d) {
+-            int s = static_cast<int>(std::floor(static_cast<double>(d) * scale));
+-            double fx = static_cast<double>(d + 1) - static_cast<double>(s + 1) * inv_scale;
+-            fx = (fx <= 0.0) ? 0.0 : (fx - std::floor(fx));
+-            if (s < 0) { s = 0; fx = 0.0; }
+-            if (s >= src_len - 1) { s = src_len - 1; fx = 0.0; }
+-            if (fx <= 1e-7 || s + 1 >= src_len) {
+-                taps.push_back({s, 1.0f});
+-            } else {
+-                taps.push_back({s, static_cast<float>(1.0 - fx)});
+-                taps.push_back({s + 1, static_cast<float>(fx)});
+-            }
+-            offsets.push_back(static_cast<int>(taps.size()));
++    for (int d = 0; d < dst_len; ++d) {
++        float f = static_cast<float>((static_cast<double>(d) + 0.5) * scale - 0.5);
++        const int s = static_cast<int>(std::floor(f));
++        const float x = f - static_cast<float>(s);
++        float w[4];
++        cubic_weights_cv2(x, w);
++        for (int k = 0; k < 4; ++k) {
++            int idx = std::max(0, std::min(src_len - 1, s - 1 + k));
++            taps.push_back({idx, w[k]});
+         }
++        offsets.push_back(static_cast<int>(taps.size()));
+     }
+ }
+ 
+ } // namespace detail
+ 
+-// Full Pixtral preprocessing: RGB uint8 -> INTER_AREA resize -> CLIP norm CHW FP32 + tokens
++// Full Pixtral preprocessing: RGB uint8 -> cv2.INTER_CUBIC FP32 resize -> CLIP norm CHW FP32 + tokens
+ inline PreprocessedImage preprocess_pixtral_image(
+     const DecodedImage& img,
+     int patch_size = 14,
+@@ -8239,8 +8218,8 @@ inline PreprocessedImage preprocess_pixtral_image(
+ 
+     std::vector<int> x_off, y_off;
+     std::vector<detail::AxisTap> x_taps, y_taps;
+-    detail::build_inter_area_1d(src_w, dst_w, x_off, x_taps);
+-    detail::build_inter_area_1d(src_h, dst_h, y_off, y_taps);
++    detail::build_inter_cubic_1d(src_w, dst_w, x_off, x_taps);
++    detail::build_inter_cubic_1d(src_h, dst_h, y_off, y_taps);
+ 
+     // Pass 1: horizontal resample [src_h, src_w, 3] -> tmp [src_h, dst_w, 3] FP32
+     std::vector<float> tmp(static_cast<size_t>(src_h) * static_cast<size_t>(dst_w) * 3u);
+diff --git a/src/main.cpp b/src/main.cpp
+index 0413098..70b2661 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -251,52 +251,19 @@ static const char* moe_quant_mode_str(chonk::MoeQuantMode m) {
+     }
+ }
+ 
+-// Returns true if token is Special, ASCII, Latin-1/Latin-Extended-A/B (French/Portuguese/Spanish/German/
+-// Italian/Polish/Nordic: é è ç ã ñ ü ß œ æ ...), or common UTF-8 punctuation (— – ’ “ ” … €).
+-// Covers 141,143 / 262,144 Tekken v15 tokens in Band 0; all remaining Unicode (CJK/Cyrillic/Arabic/Emoji)
+-// lives in Band 1 of the full-262K W2 head so NO language ever falls back to slow INT4 LM head!
+-static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+-    if (id < tok.num_special_tokens()) return true;
+-    std::string_view sv = tok.token_bytes(id, false);
+-    const size_t n = sv.size();
+-    for (size_t i = 0; i < n; ) {
+-        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+-        if (b0 < 0x80u) {
+-            ++i;
+-            continue;
+-        }
+-        if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+-            if ((b1 & 0xC0u) != 0x80u) return false;
+-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
+-            if (cp >= 0x0080u && cp <= 0x024Fu) { i += 2; continue; }
+-            return false;
+-        }
+-        if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+-            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+-                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+-                                 static_cast<uint32_t>(b2 & 0x3Fu));
+-            if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
+-            return false;
+-        }
+-        return false;
+-    }
+-    return true;
+-}
+-
+-// Wave 7B: Classify Band-0 tokens into 3 frequency tiers for FR-Spec + automatic Western-Latin expansion:
+-//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K/24K draft shortlist
+-//   1 = Tier-1 Western Latin (é è ê ç à ô œ ã õ á í ó ú ñ ü ß ...) -> front-loaded right after Tier-0!
++// Wave 7B + CJK/Emoji Band-0 integration for 3-Tier FR-Spec 32K:
++//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K draft shortlist
++//   1 = Tier-1 Western Latin + ALL CJK / CJK Punct / Fullwidth / Bopomofo / Symbols / Emoji /
++//       single raw byte >= 0x80 / partial UTF-8 pieces (>= 0xE2 or 0x80..0xBF)
+ //   2 = Tier-2 Extended Latin (0x0100..0x024F minus œ/Œ)
+-//  -1 = Band-1 Non-Latin UTF-8 (CJK / Cyrillic / Arabic / Emoji)
++//  -1 = Band-1 Other UTF-8 (Japanese Kana, Korean Hangul, Cyrillic, Arabic, Indic -> full-262K fallback!)
+ static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+     if (id < tok.num_special_tokens()) return 0;
+     std::string_view sv = tok.token_bytes(id, false);
+     const size_t n = sv.size();
+-    bool has_west = false;
++    if (n == 0) return 0;
++    if (n == 1) return (static_cast<unsigned char>(sv[0]) < 0x80u) ? 0 : 1;
++    bool has_t1 = false;
+     bool has_ext = false;
+     for (size_t i = 0; i < n; ) {
+         const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+@@ -306,10 +273,12 @@ static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+         }
+         if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+-            if ((b1 & 0xC0u) != 0x80u) return -1;
++            if ((b1 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 1 : -1;
++            }
+             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
+             if ((cp >= 0x0080u && cp <= 0x00FFu) || cp == 0x0152u || cp == 0x0153u) {
+-                has_west = true; i += 2; continue;
++                has_t1 = true; i += 2; continue;
+             }
+             if (cp >= 0x0100u && cp <= 0x024Fu) {
+                 has_ext = true; i += 2; continue;
+@@ -319,20 +288,60 @@ static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+         if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+             const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return -1;
++            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u) ? 1 : -1;
++            }
+             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                                  (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                                  static_cast<uint32_t>(b2 & 0x3Fu));
++            if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
++                return (b0 >= 0xE2u) ? 1 : -1;
++            }
+             if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
++            if ((cp >= 0x2100u && cp <= 0x27BFu) || (cp >= 0x2900u && cp <= 0x2BFFu) ||
++                (cp >= 0x2E80u && cp <= 0x2FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
++                (cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
++                (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
++                (cp >= 0xFE00u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
++                has_t1 = true; i += 3; continue;
++            }
++            return -1;
++        }
++        if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
++            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
++            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
++            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
++            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
++                return (b0 >= 0xE2u) ? 1 : -1;
++            }
++            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
++                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
++                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
++                                 static_cast<uint32_t>(b3 & 0x3Fu));
++            if (cp < 0x10000u || cp > 0x10FFFFu) {
++                return (b0 >= 0xE2u) ? 1 : -1;
++            }
++            if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
++                has_t1 = true; i += 4; continue;
++            }
+             return -1;
+         }
++        if (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) {
++            has_t1 = true;
++            ++i;
++            continue;
++        }
+         return -1;
+     }
+     if (has_ext) return 2;
+-    if (has_west) return 1;
++    if (has_t1) return 1;
+     return 0;
+ }
+ 
++static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
++    return classify_band0_token(tok, id) >= 0;
++}
++
+ static std::vector<int32_t> build_tiered_vocab_shortlist(
+     const chonk::TekkenTokenizer& tok,
+     int target_tier0_size,
+diff --git a/src/model.cu b/src/model.cu
+index 0da52b5..117846b 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -4646,7 +4646,7 @@ void NemoChonkEngine::ensure_scratch(int T) {
+     alloc_t(d_batch_target_toks_, kMaxBatchSlots);
+     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
+     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
+-    alloc_t(d_img_positions_, 8192);
++    alloc_t(d_img_positions_, kMaxVisionImgTokens);
+     alloc_t(d_batch_sync_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
+     alloc_t(d_moe_pf_offsets_, 513);
+     alloc_t(d_moe_pf_toks_, B * 10);
+@@ -9629,7 +9629,9 @@ void NemoChonkEngine::prefill_slot(
+ 
+     const bool has_vision = (img_embeds_opt != nullptr && img_positions_opt != nullptr && n_img_tokens > 0);
+     if (has_vision) {
+-        if (n_img_tokens > 8192) throw std::runtime_error("Too many vision [IMG] tokens (>8192)");
++        if (n_img_tokens > kMaxVisionImgTokens) {
++            throw std::runtime_error("Too many vision [IMG] tokens (>" + std::to_string(kMaxVisionImgTokens) + ")");
++        }
+         CHONK_CUDA_CHECK(cudaMemcpyAsync(
+             d_img_positions_, img_positions_opt,
+             static_cast<size_t>(n_img_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+@@ -10877,7 +10879,7 @@ void NemoChonkEngine::emit_draft_head_top2_on_stream(
+ void NemoChonkEngine::emit_draft_head_sample_on_stream(
+     const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
+     int32_t* dst_tok, int32_t* saved_ids, float* saved_probs,
+-    int32_t* dst_tok_b0, float* saved_probs_b0) {
++    int32_t* dst_tok_b0, float* saved_probs_b0, int slot) {
+ 
+     const int V = cfg_.vocab_size;
+     // Tiered multilingual W2 head: Band 0 (141K ASCII+Latin+Punct) when allow_shortlist=true,
+@@ -10908,7 +10910,7 @@ void NemoChonkEngine::emit_draft_head_sample_on_stream(
+     };
+ 
+     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
+-        const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist);
++        const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist, slot);
+         bf16_to_half_div16_and_gsum64_kernel<<<cfg_.dim / 64, 32, 0, stream_>>>(
+             d_h_row, d_fp8_x_h_, d_draft_gsum_, cfg_.dim);
+         gemv_w2_g64_draft_lm_head_h2_kernel<<<(Vd_mtp + 7) / 8, 128, 0, stream_>>>(
+@@ -10941,7 +10943,7 @@ void NemoChonkEngine::emit_draft_head_sample_on_stream(
+ 
+ void NemoChonkEngine::emit_draft_head_bushy_tree5_on_stream(
+     const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
+-    int32_t* dst_toks, int32_t* saved_ids, float* saved_probs) {
++    int32_t* dst_toks, int32_t* saved_ids, float* saved_probs, int slot) {
+ 
+     const int V = cfg_.vocab_size;
+     const bool draft_usable = (opts_.draft_head != DraftHeadMode::None) &&
+@@ -10970,7 +10972,7 @@ void NemoChonkEngine::emit_draft_head_bushy_tree5_on_stream(
+     };
+ 
+     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
+-        const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist);
++        const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist, slot);
+         bf16_to_half_div16_and_gsum64_kernel<<<cfg_.dim / 64, 32, 0, stream_>>>(
+             d_h_row, d_fp8_x_h_, d_draft_gsum_, cfg_.dim);
+         gemv_w2_g64_draft_lm_head_h2_kernel<<<(Vd_mtp + 7) / 8, 128, 0, stream_>>>(
+@@ -11956,7 +11958,7 @@ void NemoChonkEngine::emit_draft_head_conf_on_stream(
+ //   - Per-slot Think-Guard logit bias + mixed greedy & Top-512 stochastic slots in ONE CUDA Graph!
+ // ============================================================================
+ void NemoChonkEngine::emit_draft_head_batch_on_stream(
+-    const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist) {
++    const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist, bool use_latin_tier) {
+ 
+     const int V = cfg_.vocab_size;
+     const int D = cfg_.dim;
+@@ -12004,8 +12006,10 @@ void NemoChonkEngine::emit_draft_head_batch_on_stream(
+     };
+ 
+     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
+-        // V6/V8 Single-Pass Tiered Multilingual W2 Draft Head (chunked <=16 for B up to 32!)
+-        const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist);
++        // V6/V8/V10 Single-Pass Tiered Multilingual W2 Draft Head (chunked <=16 for B up to 32!)
++        const int Vd_mtp = (allow_shortlist && use_latin_tier && draft_shortlist_latin_size_ > 0)
++            ? std::min(trunk_w2_scan_rows(true), std::max(opts_.draft_vocab_size, draft_shortlist_latin_size_))
++            : mtp_w2_scan_rows(allow_shortlist);
+         const int grid = (Vd_mtp + 7) / 8;
+         for (int off = 0; off < B; off += 16) {
+             const int chunk = std::min(16, B - off);
+@@ -12108,6 +12112,7 @@ void NemoChonkEngine::step_mtp_batch(
+     const int D = cfg_.dim;
+ 
+     bool allow_shortlist = true;
++    bool any_latin_tier = false;
+     bool need_sample = false;
+     int32_t h_slots[kMaxMtpBatchSlots] = {}, h_kv_pos[kMaxMtpBatchSlots] = {};
+     int32_t h_mtp_pos[kMaxMtpBatchSlots] = {}, h_sync_len[kMaxMtpBatchSlots] = {};
+@@ -12137,6 +12142,7 @@ void NemoChonkEngine::step_mtp_batch(
+         h_bias_tok[b] = in[b].bias_token_id;
+         h_bias_val[b] = in[b].bias_value;
+         if (!in[b].allow_shortlist) allow_shortlist = false;
++        if (s >= 0 && s < kMaxBatchSlots && slot_use_latin_tier_[s]) any_latin_tier = true;
+         if (in[b].temperature > 0.0f || out[b].out_cand_ids != nullptr) need_sample = true;
+     }
+ 
+@@ -12145,7 +12151,7 @@ void NemoChonkEngine::step_mtp_batch(
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+     // V9 Wave A3: any_bias removed from CUDA Graph key! Greedy K=64 unconditionally folds d_batch_bias_tok/val!
+     const bool fp8_bias_fold = (w_lm_head_.dtype == WeightDType::FP8);
+-    const int key = (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) | ((sync_stride & 7) << 5) | (need_sample ? 256 : 0);
++    const int key = (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) | ((sync_stride & 7) << 5) | (need_sample ? 256 : 0) | ((allow_shortlist && any_latin_tier) ? 512 : 0);
+ 
+     auto emit_batch_body = [&](bool extract_top512) {
+         // 1. Padded Batched MTP Sync (sync_stride tokens/seq masked by d_batch_sync_len_) -> d0 for slots with n_sync > 0
+@@ -12160,7 +12166,7 @@ void NemoChonkEngine::step_mtp_batch(
+                                      mtp_w_.has_3tap, d_batch_sync_taps_in_);
+         batch_mtp_pick_sync_h_kernel<<<B, 256, 0, stream_>>>(
+             d_mtp_h_out_, d_slot_verify_hidden_, d_batch_slots_, d_batch_sync_len_, d_mtp_h_in_, D, sync_stride, kMaxVerifySlots);
+-        emit_draft_head_batch_on_stream(d_mtp_h_in_, B, allow_shortlist);
++        emit_draft_head_batch_on_stream(d_mtp_h_in_, B, allow_shortlist, any_latin_tier);
+         batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
+             d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, 1, V, true);
+         batch_inc_pos_kernel<<<1, 64, 0, stream_>>>(d_batch_mtp_pos_, d_batch_sync_len_, B, true);
+@@ -12173,7 +12179,7 @@ void NemoChonkEngine::step_mtp_batch(
+             }
+             batch_gather_draft_tok_kernel<<<1, 64, 0, stream_>>>(d_batch_verify_toks_, d_token_ids_, B, s);
+             run_mtp_body_batch_on_stream(d_mtp_h_in_, B, 1, nullptr);
+-            emit_draft_head_batch_on_stream(d_mtp_h_out_, B, allow_shortlist);
++            emit_draft_head_batch_on_stream(d_mtp_h_out_, B, allow_shortlist, any_latin_tier);
+             batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
+                 d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, s + 1, V, false);
+         }
+@@ -13002,7 +13008,8 @@ void NemoChonkEngine::step_mtp_fused_c1_sample(
+     const int V = cfg_.vocab_size;
+     const int D = cfg_.dim;
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+-    const int key = (slot << 3) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0);
++    const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
++    const int key = (slot << 4) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (lat_tier ? 4 : 0);
+ 
+     DraftSampleParamsGpu dsp{};
+     dsp.seed = seed;
+@@ -13020,7 +13027,7 @@ void NemoChonkEngine::step_mtp_fused_c1_sample(
+             mtp_w_.has_3tap ? (d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D) : nullptr);
+         emit_draft_head_sample_on_stream(
+             d_mtp_h_out_ + static_cast<size_t>(T_sync - 1) * D, 0, allow_shortlist,
+-            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0);
++            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0, nullptr, nullptr, slot);
+ 
+         for (int s = 1; s < mtp_depth; ++s) {
+             inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, (s == 1) ? T_sync : 1);
+@@ -13030,7 +13037,7 @@ void NemoChonkEngine::step_mtp_fused_c1_sample(
+             run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
+             emit_draft_head_sample_on_stream(
+                 d_mtp_h_out_, s, allow_shortlist,
+-                d_verify_toks_ + s + 1, d_draft_saved_ids_ + s * 512, d_draft_saved_probs_ + s * 512);
++                d_verify_toks_ + s + 1, d_draft_saved_ids_ + s * 512, d_draft_saved_probs_ + s * 512, nullptr, nullptr, slot);
+         }
+ 
+         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_verify_toks_, d_token_ids_, M_ver);
+@@ -13136,7 +13143,8 @@ int NemoChonkEngine::step_mtp_fused_c1_sample_gpu(
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+     const int k_rescore = fast_lm ? ((temperature < 0.8f) ? 128 : 256) : 512;
+     const int kr_bit = (k_rescore == 128) ? 0 : ((k_rescore == 256) ? 1 : 2);
+-    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2);
++    const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
++    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2) | (lat_tier ? 16 : 0);
+ 
+     // Wave 2C + Wave 5C: Decouple draft_top_p = 1.0f / draft_min_p = 0.0f / draft_top_k = 0 AND
+     // decoupled draft temperature Td = stoch_draft_temp_scale * T (slot 0) from exact target
+@@ -13169,7 +13177,7 @@ int NemoChonkEngine::step_mtp_fused_c1_sample_gpu(
+             mtp_w_.has_3tap ? (d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * D) : nullptr);
+         emit_draft_head_sample_on_stream(
+             d_mtp_h_out_ + static_cast<size_t>(T_sync - 1) * D, 0, allow_shortlist,
+-            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0);
++            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0, nullptr, nullptr, slot);
+ 
+         for (int s = 1; s < mtp_depth; ++s) {
+             inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, (s == 1) ? T_sync : 1);
+@@ -13179,7 +13187,7 @@ int NemoChonkEngine::step_mtp_fused_c1_sample_gpu(
+             run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
+             emit_draft_head_sample_on_stream(
+                 d_mtp_h_out_, s, allow_shortlist,
+-                d_verify_toks_ + s + 1, d_draft_saved_ids_ + s * 512, d_draft_saved_probs_ + s * 512);
++                d_verify_toks_ + s + 1, d_draft_saved_ids_ + s * 512, d_draft_saved_probs_ + s * 512, nullptr, nullptr, slot);
+         }
+ 
+         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_verify_toks_, d_token_ids_, M_ver);
+@@ -13300,7 +13308,8 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+     const int k_rescore = fast_lm ? ((temperature < 0.8f) ? 128 : 256) : 512;
+     const int kr_bit = (k_rescore == 128) ? 0 : ((k_rescore == 256) ? 1 : 2);
+-    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2);
++    const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
++    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2) | (lat_tier ? 16 : 0);
+ 
+     // Wave 2C + Wave 5C: Decouple draft_top_p = 1.0f / draft_min_p = 0.0f / draft_top_k = 0 AND
+     // decoupled draft temperature Td = stoch_draft_temp_scale * T (slot 0) from exact target
+@@ -13337,7 +13346,7 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
+         emit_draft_head_sample_on_stream(
+             d_mtp_h_alt_, 0, allow_shortlist,
+             d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0,
+-            d_verify_toks_ + 4, nullptr);
++            d_verify_toks_ + 4, nullptr, slot);
+ 
+         // 2. Main branch: a0 -> a1 ([2]) at mtp_pos + T_sync (parent node = 1 -> saved slot 1)
+         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, T_sync);
+@@ -13346,7 +13355,7 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
+         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
+         emit_draft_head_sample_on_stream(
+             d_mtp_h_out_, 1, allow_shortlist,
+-            d_verify_toks_ + 2, d_draft_saved_ids_ + 1 * 512, d_draft_saved_probs_ + 1 * 512);
++            d_verify_toks_ + 2, d_draft_saved_ids_ + 1 * 512, d_draft_saved_probs_ + 1 * 512, nullptr, nullptr, slot);
+ 
+         // 3. Main branch: a1 -> a2 ([3]) at mtp_pos + T_sync + 1 (parent node = 2 -> saved slot 2)
+         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, 1);
+@@ -13355,7 +13364,7 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
+         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
+         emit_draft_head_sample_on_stream(
+             d_mtp_h_out_, 2, allow_shortlist,
+-            d_verify_toks_ + 3, d_draft_saved_ids_ + 2 * 512, d_draft_saved_probs_ + 2 * 512);
++            d_verify_toks_ + 3, d_draft_saved_ids_ + 2 * 512, d_draft_saved_probs_ + 2 * 512, nullptr, nullptr, slot);
+ 
+         // 4. Full 40-block Tree-5 Verify + Fast LM Head + Exact Without-Replacement GPU Tree Leviathan!
+         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_verify_toks_, d_token_ids_, M_ver);
+@@ -13483,7 +13492,8 @@ int NemoChonkEngine::step_mtp_bushy_tree5_c1_sample_gpu(
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+     const int k_rescore = fast_lm ? ((temperature < 0.8f) ? 128 : 256) : 512;
+     const int kr_bit = (k_rescore == 128) ? 0 : ((k_rescore == 256) ? 1 : 2);
+-    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2);
++    const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
++    const int key = (slot << 5) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2) | (lat_tier ? 16 : 0);
+ 
+     Tree5SampleParamsV10 tsp{};
+     tsp.seed         = seed;
+@@ -13510,7 +13520,7 @@ int NemoChonkEngine::step_mtp_bushy_tree5_c1_sample_gpu(
+             d_mtp_h_out_ + static_cast<size_t>(T_sync - 1) * D, d_mtp_h_alt_, D);
+         emit_draft_head_bushy_tree5_on_stream(
+             d_mtp_h_alt_, 0, allow_shortlist,
+-            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0);
++            d_verify_toks_ + 1, d_draft_saved_ids_ + 0, d_draft_saved_probs_ + 0, slot);
+ 
+         // 2. ONLY 1 extra MTP step: a0 ([1]) -> a1 ([4]) at mtp_pos + T_sync!
+         inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_, T_sync);
+@@ -13519,7 +13529,7 @@ int NemoChonkEngine::step_mtp_bushy_tree5_c1_sample_gpu(
+         run_mtp_body_on_stream(d_mtp_h_in_, 1, 0, slot, d_mtp_pos_);
+         emit_draft_head_bushy_tree5_on_stream(
+             d_mtp_h_out_, 1, allow_shortlist,
+-            d_verify_toks_ + 4, d_draft_saved_ids_ + 512, d_draft_saved_probs_ + 512);
++            d_verify_toks_ + 4, d_draft_saved_ids_ + 512, d_draft_saved_probs_ + 512, slot);
+ 
+         // 3. Full 40-block Bushy Tree-5 Verify + Fast LM Head + Exact Block+SpecTr-WOR Verifier!
+         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_verify_toks_, d_token_ids_, M_ver);
+@@ -14892,7 +14902,8 @@ void NemoChonkEngine::step_mtp_tree6_c1(
+     const int V = cfg_.vocab_size;
+     const int D = cfg_.dim;
+     const bool fast_lm = can_use_fast_trunk_lm_head(M_ver, allow_shortlist);
+-    const int key = (slot << 3) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0);
++    const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
++    const int key = (slot << 4) | (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (lat_tier ? 4 : 0);
+ 
+     auto emit_tree6_body = [&]() {
+         // Tree-6 Deep topology (T=6): [0:root -> 1:a0 -> 2:a1 -> 3:a2 -> 4:a3, 0 -> 5:b0]
+diff --git a/src/model.hpp b/src/model.hpp
+index 3a607e3..e751708 100644
+--- a/src/model.hpp
++++ b/src/model.hpp
+@@ -1785,7 +1785,8 @@ private:
+     int32_t* d_batch_target_toks_ = nullptr;   // [16]
+     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
+     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
+-    int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
++    static constexpr int kMaxVisionImgTokens = 65536;
++    int32_t* d_img_positions_ = nullptr;       // [kMaxVisionImgTokens] temp device buffer for vision [IMG] positions
+     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
+     cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..32] greedy 1-Graph Fused MTP!
+     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {};
+@@ -1976,9 +1977,11 @@ private:
+                                         int32_t* dst_top1, int32_t* dst_top2, int slot = -1);
+     void emit_draft_head_sample_on_stream(const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
+                                           int32_t* dst_tok, int32_t* saved_ids, float* saved_probs,
+-                                          int32_t* dst_tok_b0 = nullptr, float* saved_probs_b0 = nullptr);
++                                          int32_t* dst_tok_b0 = nullptr, float* saved_probs_b0 = nullptr,
++                                          int slot = -1);
+     void emit_draft_head_bushy_tree5_on_stream(const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
+-                                               int32_t* dst_toks, int32_t* saved_ids, float* saved_probs);
++                                               int32_t* dst_toks, int32_t* saved_ids, float* saved_probs,
++                                               int slot = -1);
+     void run_gdp_tree_devmask(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+                               int T, const uint32_t* d_packed_parents, const uint64_t* d_packed_anc_masks);
+     void run_dsa_tree_devmask(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
+@@ -2049,7 +2052,7 @@ private:
+     void run_mtp_body_batch_on_stream(const __nv_bfloat16* d_h_prev, int B, int T_per_seq,
+                                       const int32_t* d_valid_lens = nullptr,
+                                       bool use_3tap = false, const __nv_bfloat16* d_3tap_in = nullptr);
+-    void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
++    void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist, bool use_latin_tier = false);
+     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
+     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
+                                         int32_t* dst_tok, void* dst_conf, int slot = -1);
