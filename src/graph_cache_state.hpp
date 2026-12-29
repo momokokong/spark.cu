@@ -22,8 +22,10 @@ constexpr int dflash_fused_graph_variant(bool allow_shortlist, bool use_shortlis
            (need_sample ? 32 : 0) | (use_dosa_long ? 64 : 0);
 }
 
-constexpr int mtp3_graph_variant(bool allow_shortlist, bool fast_lm, int sync_stride) {
-    return (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | ((sync_stride & 7) << 2);
+constexpr int mtp3_graph_variant(bool allow_shortlist, bool fast_lm, int sync_stride,
+                                 bool lat_tier = false, bool b1_tier = false) {
+    return (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | ((sync_stride & 7) << 2) |
+           (lat_tier ? 32 : 0) | (b1_tier ? 64 : 0);
 }
 
 constexpr int trunk_verify_graph_variant(bool allow_shortlist, bool fast_lm, bool cap_taps) {
