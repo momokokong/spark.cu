@@ -8141,7 +8141,8 @@ inline std::vector<int32_t> build_pixtral_placeholder_tokens(
 }
 
 // -----------------------------------------------------------------------------
-// Exact OpenCV INTER_AREA separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
+// Exact OpenCV INTER_CUBIC separable FP32 resize (RGB HWC uint8 -> CHW FP32 norm)
+// Matches mistral_common.tokens.tokenizers.image.transform_image (a = -0.75, clamped border)
 // -----------------------------------------------------------------------------
 namespace detail {
 
@@ -8150,10 +8151,18 @@ struct AxisTap {
     float weight;
 };
 
-// Build 1D OpenCV INTER_AREA resampling plan from src_len -> dst_len
-inline void build_inter_area_1d(int src_len, int dst_len,
-                                std::vector<int>& offsets,
-                                std::vector<AxisTap>& taps) {
+inline void cubic_weights_cv2(float x, float w[4]) {
+    constexpr float A = -0.75f;
+    w[0] = ((A * (x + 1.0f) - 5.0f * A) * (x + 1.0f) + 8.0f * A) * (x + 1.0f) - 4.0f * A;
+    w[1] = ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
+    w[2] = ((A + 2.0f) * (1.0f - x) - (A + 3.0f)) * (1.0f - x) * (1.0f - x) + 1.0f;
+    w[3] = 1.0f - w[0] - w[1] - w[2];
+}
+
+// Build 1D OpenCV INTER_CUBIC resampling plan from src_len -> dst_len
+inline void build_inter_cubic_1d(int src_len, int dst_len,
+                                 std::vector<int>& offsets,
+                                 std::vector<AxisTap>& taps) {
     offsets.clear();
     taps.clear();
     offsets.reserve(static_cast<size_t>(dst_len) + 1);
@@ -8168,55 +8177,25 @@ inline void build_inter_area_1d(int src_len, int dst_len,
         return;
     }
 
+    taps.reserve(static_cast<size_t>(dst_len) * 4u);
     const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
-    if (scale >= 1.0) {
-        // Exact pixel-area overlap averaging (cv2.INTER_AREA downsampling)
-        const double inv_scale = 1.0 / scale;
-        for (int d = 0; d < dst_len; ++d) {
-            const double fs1 = static_cast<double>(d) * scale;
-            const double fs2 = fs1 + scale;
-            const int s_start = std::max(0, static_cast<int>(std::floor(fs1)));
-            const int s_end = std::min(src_len, static_cast<int>(std::ceil(fs2)));
-            double wsum = 0.0;
-            const size_t base = taps.size();
-            for (int s = s_start; s < s_end; ++s) {
-                const double ov = std::min(static_cast<double>(s + 1), fs2) -
-                                  std::max(static_cast<double>(s), fs1);
-                if (ov > 1e-12) {
-                    const double w = ov * inv_scale;
-                    taps.push_back({s, static_cast<float>(w)});
-                    wsum += w;
-                }
-            }
-            if (wsum > 0.0 && std::abs(wsum - 1.0) > 1e-6) {
-                const float inv_w = static_cast<float>(1.0 / wsum);
-                for (size_t k = base; k < taps.size(); ++k) taps[k].weight *= inv_w;
-            }
-            offsets.push_back(static_cast<int>(taps.size()));
+    for (int d = 0; d < dst_len; ++d) {
+        float f = static_cast<float>((static_cast<double>(d) + 0.5) * scale - 0.5);
+        const int s = static_cast<int>(std::floor(f));
+        const float x = f - static_cast<float>(s);
+        float w[4];
+        cubic_weights_cv2(x, w);
+        for (int k = 0; k < 4; ++k) {
+            int idx = std::max(0, std::min(src_len - 1, s - 1 + k));
+            taps.push_back({idx, w[k]});
         }
-    } else {
-        // OpenCV INTER_AREA upsampling (imgproc/src/resize.cpp exact formula)
-        const double inv_scale = static_cast<double>(dst_len) / static_cast<double>(src_len);
-        for (int d = 0; d < dst_len; ++d) {
-            int s = static_cast<int>(std::floor(static_cast<double>(d) * scale));
-            double fx = static_cast<double>(d + 1) - static_cast<double>(s + 1) * inv_scale;
-            fx = (fx <= 0.0) ? 0.0 : (fx - std::floor(fx));
-            if (s < 0) { s = 0; fx = 0.0; }
-            if (s >= src_len - 1) { s = src_len - 1; fx = 0.0; }
-            if (fx <= 1e-7 || s + 1 >= src_len) {
-                taps.push_back({s, 1.0f});
-            } else {
-                taps.push_back({s, static_cast<float>(1.0 - fx)});
-                taps.push_back({s + 1, static_cast<float>(fx)});
-            }
-            offsets.push_back(static_cast<int>(taps.size()));
-        }
+        offsets.push_back(static_cast<int>(taps.size()));
     }
 }
 
 } // namespace detail
 
-// Full Pixtral preprocessing: RGB uint8 -> INTER_AREA resize -> CLIP norm CHW FP32 + tokens
+// Full Pixtral preprocessing: RGB uint8 -> cv2.INTER_CUBIC FP32 resize -> CLIP norm CHW FP32 + tokens
 inline PreprocessedImage preprocess_pixtral_image(
     const DecodedImage& img,
     int patch_size = 14,
@@ -8239,8 +8218,8 @@ inline PreprocessedImage preprocess_pixtral_image(
 
     std::vector<int> x_off, y_off;
     std::vector<detail::AxisTap> x_taps, y_taps;
-    detail::build_inter_area_1d(src_w, dst_w, x_off, x_taps);
-    detail::build_inter_area_1d(src_h, dst_h, y_off, y_taps);
+    detail::build_inter_cubic_1d(src_w, dst_w, x_off, x_taps);
+    detail::build_inter_cubic_1d(src_h, dst_h, y_off, y_taps);
 
     // Pass 1: horizontal resample [src_h, src_w, 3] -> tmp [src_h, dst_w, 3] FP32
     std::vector<float> tmp(static_cast<size_t>(src_h) * static_cast<size_t>(dst_w) * 3u);
