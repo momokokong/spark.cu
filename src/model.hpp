@@ -1029,7 +1029,7 @@ public:
     static constexpr int kDflashTreeGraphVariants     = 1280;// multistem x forks(5) x 8 flag bits
     static constexpr int kMtpC1FusedGraphVariants     = 16;
     static constexpr int kMtpC1FusedSampleVariants    = 16;  // allow x fast_lm x lat_tier x b1_tier
-    static constexpr int kMtpC1SampleGpuVariants      = 64;  // allow x fast_lm x kr(4) x lat_tier x b1_tier
+    static constexpr int kMtpC1SampleGpuVariants      = 128; // allow x fast_lm x kr(4) x lat_tier x b1_tier x cap_df
     static constexpr int kMtpC1Tree5Variants          = 16;
     static constexpr int kMtpC1Tree6Variants          = 4;
     static constexpr int kMtpC1MorphVariants          = 16;
@@ -1044,7 +1044,7 @@ public:
     static_assert(kDflashTreeGraphVariants >= 2 * 5 * 128, "DFlash tree cache must cover multistem x forks x flags");
     static_assert(kMtpC1FusedGraphVariants >= 16, "MTP fused cache must cover all flag variants");
     static_assert(kMtpC1FusedSampleVariants >= 16, "MTP fused sample cache must cover allow/fast/tiers");
-    static_assert(kMtpC1SampleGpuVariants >= 64, "MTP sample GPU cache must cover allow/fast/kr/tiers");
+    static_assert(kMtpC1SampleGpuVariants >= 128, "MTP sample GPU cache must cover allow/fast/kr/tiers/cap_df");
     static_assert(kMtpC1DynMorphVariants >= 16, "DynMorph cache must cover realistic per-slot variants");
     static_assert(kMtpC1WhileGraphVariants >= 16, "while cache must cover max_k x threshold variants");
     static constexpr int kDflashV10BlkVariants        = 13;  // M_blk 4..12
