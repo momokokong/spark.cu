@@ -578,6 +578,7 @@ struct HybridDrafterController {
     EvictBlockConfig evict_cfg{};
     bool  evict_prose_enabled    = false; // SPARK_V12_EVICT_DFLASH=1
     bool  multistem_tree_enabled = false; // SPARK_V12_MULTISTEM_TREE=1
+    bool  start_eagle_first      = false; // SPARK_V12_START_EAGLE=1
     int   df_B_cfg               = 16;
     bool  fixed_block            = false;
     bool  hybrid_dflash          = true;
@@ -620,6 +621,11 @@ struct HybridDrafterController {
         return (e != nullptr && e[0] != '\0') && (std::atoi(e) != 0);
     }
 
+    static bool env_start_eagle_first() {
+        const char* e = std::getenv("SPARK_V12_START_EAGLE");
+        return (e != nullptr && e[0] != '\0') && (std::atoi(e) != 0);
+    }
+
     static bool parse_env_float(const char* name, float& out_val) {
         const char* e = std::getenv(name);
         if (e == nullptr || e[0] == '\0') return false;
@@ -646,6 +652,7 @@ struct HybridDrafterController {
         evict_cfg.max_b = cfg_df_B;
         evict_prose_enabled = env_evict_prose_enabled();
         multistem_tree_enabled = env_multistem_tree_enabled();
+        start_eagle_first = env_start_eagle_first();
         evict_cfg.evict_prose_enabled = evict_prose_enabled;
         if (env_pa_moe_spec_enabled()) {
             evict_cfg.t_draft_ms      = 1.65f;
@@ -687,15 +694,25 @@ struct HybridDrafterController {
             state.dflash_probe_rounds = 0;
             state.dflash_probe_acc = 0;
         } else if (evict_prose_enabled) {
-            // Unlock lean DFlash2 directly on Prose without waiting for n_acc >= 8 x 2 lockout!
-            state.reset(/*start_dflash=*/true, cfg_df_B);
-            state.dflash_cur_block = (evict_cfg.pa_sat_b > 0)
-                ? std::min(8, std::max(4, cfg_df_B))
-                : (start_dflash
+            if (start_eagle_first) {
+                state.reset(/*start_dflash=*/false, cfg_df_B);
+                state.dflash_cur_block = (evict_cfg.pa_sat_b > 0)
                     ? std::min(8, std::max(4, cfg_df_B))
-                    : std::min(6, std::max(4, cfg_df_B)));
-            state.dflash_probe_rounds = 0;
-            state.dflash_probe_acc = 0;
+                    : std::min(6, std::max(4, cfg_df_B));
+                state.dflash_probe_rounds = 0;
+                state.dflash_probe_acc = 0;
+                eagle_probe_done = true; // started in EAGLE-3; no opening DFlash2->EAGLE-3 detour
+            } else {
+                // Unlock lean DFlash2 directly on Prose without waiting for n_acc >= 8 x 2 lockout!
+                state.reset(/*start_dflash=*/true, cfg_df_B);
+                state.dflash_cur_block = (evict_cfg.pa_sat_b > 0)
+                    ? std::min(8, std::max(4, cfg_df_B))
+                    : (start_dflash
+                        ? std::min(8, std::max(4, cfg_df_B))
+                        : std::min(6, std::max(4, cfg_df_B)));
+                state.dflash_probe_rounds = 0;
+                state.dflash_probe_acc = 0;
+            }
         } else {
             state.reset(start_dflash, cfg_df_B);
         }
@@ -882,7 +899,7 @@ struct HybridDrafterController {
                         eagle_rate_init && dflash_rate_ema < eagle_rate_ema * 0.98f) {
                         state.prefer_dflash = false;
                         state.dflash_json_burst = false;
-                        state.dflash_cooldown = 0;
+                        state.dflash_cooldown = start_eagle_first ? 12 : 0;
                         state.eagle_high_streak = 0;
                         state.dflash_low_streak = 0;
                         state.dflash_marginal_streak = 0;
@@ -919,6 +936,89 @@ struct HybridDrafterController {
                     state.prefer_dflash = false;
                     state.dflash_json_burst = false;
                     state.dflash_cooldown = 0;
+                    state.eagle_high_streak = 0;
+                    state.dflash_low_streak = 0;
+                    state.dflash_marginal_streak = 0;
+                    state.dflash_rounds_in_burst = 0;
+                    state.dflash_probe_rounds = 0;
+                    state.dflash_probe_acc = 0;
+                    evict_zero_streak = 0;
+                    dflash_under_streak = 0;
+                    eagle_under_streak = 0;
+                    eagle_steady_rounds = 0;
+                    return true;
+                }
+                return false;
+            }
+
+            if (start_eagle_first) {
+                // Token-1 json_promote may enter DFlash2 before EAGLE-3 ever ran.
+                if (!eagle_rate_init) {
+                    if (dflash_bandit_rounds >= 4 && dflash_rate_ema < 110.0f) {
+                        eagle_probe_rem = 3;
+                        eagle_probe_done = false;
+                        eagle_rate_init = false;
+                        eagle_rate_ema = 0.0f;
+                        state.prefer_dflash = false;
+                        state.dflash_json_burst = false;
+                        state.dflash_cooldown = 0;
+                        state.eagle_high_streak = 0;
+                        state.dflash_low_streak = 0;
+                        state.dflash_marginal_streak = 0;
+                        state.dflash_rounds_in_burst = 0;
+                        state.dflash_probe_rounds = 0;
+                        state.dflash_probe_acc = 0;
+                        evict_zero_streak = 0;
+                        dflash_under_streak = 0;
+                        eagle_under_streak = 0;
+                        eagle_steady_rounds = 0;
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (state.dflash_json_burst) {
+                    if (dflash_rate_ema < eagle_rate_ema * 0.92f && dflash_rate_ema < 110.0f) {
+                        ++dflash_under_streak;
+                    } else {
+                        dflash_under_streak = 0;
+                    }
+                    if (dflash_under_streak >= 3) {
+                        state.prefer_dflash = false;
+                        state.dflash_json_burst = false;
+                        state.dflash_cooldown = 8;
+                        state.eagle_high_streak = 0;
+                        state.dflash_low_streak = 0;
+                        state.dflash_marginal_streak = 0;
+                        state.dflash_rounds_in_burst = 0;
+                        state.dflash_probe_rounds = 0;
+                        state.dflash_probe_acc = 0;
+                        evict_zero_streak = 0;
+                        dflash_under_streak = 0;
+                        eagle_under_streak = 0;
+                        eagle_steady_rounds = 0;
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (dflash_rate_ema >= 145.0f) {
+                    dflash_under_streak = 0;
+                    return false;
+                }
+
+                if (dflash_rate_ema < eagle_rate_ema * 0.96f) {
+                    ++dflash_under_streak;
+                } else {
+                    dflash_under_streak = 0;
+                }
+
+                const bool rate_demote = (dflash_under_streak >= 3);
+                const bool collapse_demote = (evict_zero_streak >= 3 && state.dflash_ema_acc < 1.0f);
+                if (rate_demote || collapse_demote) {
+                    state.prefer_dflash = false;
+                    state.dflash_json_burst = false;
+                    state.dflash_cooldown = collapse_demote ? 4 : 12;
                     state.eagle_high_streak = 0;
                     state.dflash_low_streak = 0;
                     state.dflash_marginal_streak = 0;
@@ -988,7 +1088,7 @@ struct HybridDrafterController {
 
     // Update controller after an EAGLE-3 DynMorph verify round.
     // Returns true iff EAGLE-3 should promote to DFlash2.
-    bool on_eagle_round(int n_acc, bool json_promote = false, float round_ms = 0.0f) {
+    bool on_eagle_round(int n_acc, bool json_promote = false, float round_ms = 0.0f, int max_eagle_acc = 11) {
         if (multistem_tree_enabled) {
             state.eagle_ema_acc = 0.65f * state.eagle_ema_acc + 0.35f * static_cast<float>(n_acc);
             if (json_promote) {
@@ -1064,6 +1164,10 @@ struct HybridDrafterController {
                 dflash_under_streak = 0;
                 eagle_under_streak = 0;
                 eagle_steady_rounds = 0;
+                if (start_eagle_first) {
+                    dflash_rate_init = false;
+                    dflash_bandit_rounds = 0;
+                }
                 return true;
             }
 
@@ -1095,8 +1199,40 @@ struct HybridDrafterController {
                 return false;
             }
 
-            // Steady-state EAGLE-3: n_acc >= 7 for 2 consecutive rounds -> promote to DFlash2 B=12/16
-            if (n_acc >= 7) {
+            if (start_eagle_first && state.dflash_cooldown > 0) {
+                --state.dflash_cooldown;
+                state.eagle_high_streak = 0;
+                return false;
+            }
+
+            // Steady-state EAGLE-3: high-acceptance streak -> promote / probe DFlash2
+            if (start_eagle_first && max_eagle_acc <= 3) {
+                if (n_acc >= max_eagle_acc) {
+                    ++state.eagle_high_streak;
+                    if (state.eagle_high_streak >= 3) {
+                        state.prefer_dflash = true;
+                        state.dflash_cur_block = std::min(8, df_B_cfg);
+                        state.dflash_ema_acc = std::max(state.dflash_ema_acc, static_cast<float>(n_acc));
+                        state.dflash_probe_rounds = 0;
+                        state.dflash_probe_acc = 0;
+                        state.dflash_json_burst = false;
+                        state.dflash_cooldown = 0;
+                        state.eagle_high_streak = 0;
+                        state.dflash_low_streak = 0;
+                        state.dflash_marginal_streak = 0;
+                        state.dflash_rounds_in_burst = 0;
+                        evict_zero_streak = 0;
+                        dflash_under_streak = 0;
+                        eagle_under_streak = 0;
+                        eagle_steady_rounds = 0;
+                        dflash_recheck_rem = 2;
+                        dflash_rate_init = false;
+                        return true;
+                    }
+                } else {
+                    state.eagle_high_streak = 0;
+                }
+            } else if (n_acc >= 7) {
                 ++state.eagle_high_streak;
                 if (state.eagle_high_streak >= 2) {
                     state.prefer_dflash = true;
@@ -1116,6 +1252,10 @@ struct HybridDrafterController {
                     dflash_under_streak = 0;
                     eagle_under_streak = 0;
                     eagle_steady_rounds = 0;
+                    if (start_eagle_first) {
+                        dflash_recheck_rem = 2;
+                        dflash_rate_init = false;
+                    }
                     return true;
                 }
             } else {
