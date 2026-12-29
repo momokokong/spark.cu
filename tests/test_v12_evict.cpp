@@ -852,6 +852,86 @@ int main() {
         std::puts("  [ContentHintState JSON + ``` fence + think_just_closed] OK");
     }
 
+    // 10. Opt-in EAGLE-3 start (`SPARK_V12_START_EAGLE=1`) + T>0 Tree-5 Bandit
+    {
+        auto round_ms_for_rate = [](int n_acc, float rate_tok_s) {
+            return 1000.0f * static_cast<float>(n_acc + 1) / rate_tok_s;
+        };
+        float p_prose[15]; fill_const(p_prose, 15, 0.62f);
+        float p_json[15];  fill_const(p_json, 15, 0.95f);
+
+        setenv("SPARK_V12_EVICT_DFLASH", "1", 1);
+        setenv("SPARK_V12_START_EAGLE", "1", 1);
+
+        auto make_start_eagle_ctrl = []() {
+            HybridDrafterController ctrl;
+            ctrl.configure_from_env(16);
+            ctrl.hybrid_dflash = true;
+            ctrl.reset(/*start_dflash=*/false, 16);
+            return ctrl;
+        };
+
+        // 10a. Starts in EAGLE-3 and stays there across 31 prose rounds (0 DFlash2 rounds)
+        {
+            auto ctrl = make_start_eagle_ctrl();
+            assert(ctrl.start_eagle_first);
+            assert(!ctrl.state.prefer_dflash);
+            assert(ctrl.eagle_probe_done);
+            for (int r = 0; r < 31; ++r) {
+                assert(!ctrl.on_eagle_round(1, false, round_ms_for_rate(1, 95.0f), /*max_eagle_acc=*/3));
+                assert(!ctrl.state.prefer_dflash);
+            }
+            std::puts("  [StartEagle 31 prose rounds] -> 0 DFlash2 rounds OK");
+        }
+
+        // 10b. json_promote jumps to DFlash2 B=16, stays when fast (128 tok/s), demotes if T=1.0 JSON-prose drops
+        {
+            auto ctrl = make_start_eagle_ctrl();
+            assert(!ctrl.on_eagle_round(2, false, round_ms_for_rate(2, 110.0f), 3));
+            assert(ctrl.on_eagle_round(2, /*json_promote=*/true, round_ms_for_rate(2, 110.0f), 3));
+            assert(ctrl.state.prefer_dflash && ctrl.state.dflash_cur_block == 16 && ctrl.state.dflash_json_burst);
+            for (int r = 0; r < 6; ++r) {
+                assert(!ctrl.on_dflash_round(6, 16, 6.0f, 0.2f, 6.0f, p_json, 15, round_ms_for_rate(6, 128.0f)));
+                assert(ctrl.state.prefer_dflash && ctrl.state.dflash_cur_block == 16);
+            }
+            // T=1.0 JSON-with-prose drop below 110 * 0.92 (101.2) & < 110 -> demotes on 3rd consecutive round
+            bool demoted = false;
+            for (int r = 0; r < 10; ++r) {
+                demoted = ctrl.on_dflash_round(2, 16, 2.5f, 0.05f, 2.5f, p_prose, 7, round_ms_for_rate(2, 90.0f));
+                if (demoted) break;
+            }
+            assert(demoted && !ctrl.state.prefer_dflash && ctrl.state.dflash_cooldown == 8);
+            std::puts("  [StartEagle json_promote keep@128 + demote@90] OK");
+        }
+
+        // 10c. T>0 Tree-5 (max_eagle_acc=3): 3 consecutive n_acc==3 rounds trigger 2-round DFlash2 probe
+        {
+            auto ctrl_win = make_start_eagle_ctrl();
+            assert(!ctrl_win.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(!ctrl_win.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(ctrl_win.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(ctrl_win.state.prefer_dflash && ctrl_win.dflash_recheck_rem == 2);
+            // Faster DFlash2 (135 > 115) -> stays in DFlash2
+            assert(!ctrl_win.on_dflash_round(5, 8, 5.0f, 0.2f, 5.0f, p_json, 7, round_ms_for_rate(5, 135.0f)));
+            assert(!ctrl_win.on_dflash_round(5, 8, 5.0f, 0.2f, 5.0f, p_json, 7, round_ms_for_rate(5, 135.0f)));
+            assert(ctrl_win.state.prefer_dflash && ctrl_win.dflash_recheck_rem == 0);
+
+            auto ctrl_lose = make_start_eagle_ctrl();
+            assert(!ctrl_lose.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(!ctrl_lose.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(ctrl_lose.on_eagle_round(3, false, round_ms_for_rate(3, 115.0f), 3));
+            assert(ctrl_lose.state.prefer_dflash && ctrl_lose.dflash_recheck_rem == 2);
+            // Slower DFlash2 (95 < 115 * 0.98) -> demotes back to EAGLE-3 with cooldown=12
+            assert(!ctrl_lose.on_dflash_round(2, 8, 2.2f, 0.08f, 2.2f, p_prose, 7, round_ms_for_rate(2, 95.0f)));
+            assert(ctrl_lose.on_dflash_round(2, 8, 2.2f, 0.08f, 2.2f, p_prose, 7, round_ms_for_rate(2, 95.0f)));
+            assert(!ctrl_lose.state.prefer_dflash && ctrl_lose.state.dflash_cooldown == 12);
+            std::puts("  [StartEagle T>0 Tree-5 probe win@135 + lose@95] OK");
+        }
+
+        unsetenv("SPARK_V12_START_EAGLE");
+        unsetenv("SPARK_V12_EVICT_DFLASH");
+    }
+
     std::puts("test_v12_evict: ALL PASSED");
     return 0;
 }

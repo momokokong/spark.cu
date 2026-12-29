@@ -13986,7 +13986,19 @@ void NemoChonkEngine::run_trunk_tree_on_stream(
                                 (gdp_stream_ != nullptr) && (ev_moe_fork_ != nullptr) && (ev_moe_join_ != nullptr);
     bool next_preread = false;
     bool final_preread = false;
-    auto maybe_tap_e3_tree = [&](int b40) {
+    auto maybe_tap_e3_tree = [&](int b40, int ckpt_idx) {
+        if (dflash_capture_taps_ && d_dflash_taps_ && T <= dflash_tap_cap_) {
+            for (int s = 0; s < 4; ++s) {
+                const bool hit = dflash_w_.tap_by_ckpt_idx
+                    ? (dflash_w_.tap_layers[s] == ckpt_idx)
+                    : (dflash_w_.tap_layers[s] + 1 == b40);
+                if (hit) {
+                    launch_dflash_pack_tap_ring_bf16(
+                        d_normed_, d_dflash_taps_, T, cfg_.dim, 5, s, 0, nullptr, 0, stream_);
+                    break;
+                }
+            }
+        }
         if (!cap_e3) return;
         if (b40 == kEagle3Taps[0] + 1) {
             eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T, 256, 0, stream_>>>(
@@ -14065,7 +14077,7 @@ void NemoChonkEngine::run_trunk_tree_on_stream(
                         d_streams_, gw.conn.read_logit, gw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T);
                 }
                 next_preread = false;
-                maybe_tap_e3_tree(block40_idx);
+                maybe_tap_e3_tree(block40_idx, b.ckpt_layer_idx);
                 run_gdp_tree(b.gdp_slot, seq_slot, d_normed_, d_mix_out_, T, packed_parents);
                 emit_block_write_and_next_read(d_mix_out_, nullptr, gw.conn, bi);
                 break;
@@ -14093,7 +14105,7 @@ void NemoChonkEngine::run_trunk_tree_on_stream(
                         cfg_.dim, cfg_.norm_eps, T);
                 }
                 next_preread = false;
-                maybe_tap_e3_tree(block40_idx);
+                maybe_tap_e3_tree(block40_idx, b.ckpt_layer_idx);
                 if (do_dual_stream) {
                     CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
                     CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
@@ -14128,7 +14140,7 @@ void NemoChonkEngine::run_trunk_tree_on_stream(
                         cfg_.dim, cfg_.norm_eps, T);
                 }
                 next_preread = false;
-                maybe_tap_e3_tree(block40_idx);
+                maybe_tap_e3_tree(block40_idx, b.ckpt_layer_idx);
                 if (do_dual_stream) {
                     CHONK_CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
                     CHONK_CUDA_CHECK(cudaStreamWaitEvent(gdp_stream_, ev_moe_fork_, 0));
@@ -14159,6 +14171,10 @@ void NemoChonkEngine::run_trunk_tree_on_stream(
     if (!final_preread) {
         wide_residual_read_rmsnorm_kernel<<<T, wr_tpb, 0, stream_>>>(
             d_streams_, d_readout_logit_, d_final_norm_, d_final_hidden_, cfg_.dim, cfg_.norm_eps, T);
+    }
+    if (dflash_capture_taps_ && d_dflash_taps_ && T <= dflash_tap_cap_) {
+        launch_dflash_pack_tap_ring_bf16(
+            d_final_hidden_, d_dflash_taps_, T, cfg_.dim, 5, 4, 0, nullptr, 0, stream_);
     }
     if (cap_e3) {
         launch_dflash_pack_tap_ring_bf16(
@@ -21492,7 +21508,8 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
     const int kr_bit = (k_rescore == 128) ? 0 : ((k_rescore == 256) ? 1 : 2);
     const bool lat_tier = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot]);
     const bool b1_tier  = (allow_shortlist && slot >= 0 && slot < kMaxBatchSlots && slot_use_band1_tier_[slot]);
-    const int gpu_var = (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2) | (lat_tier ? 16 : 0) | (b1_tier ? 32 : 0);
+    const bool cap_df = (dflash_w_.loaded && d_dflash_taps_ != nullptr);
+    const int gpu_var = (allow_shortlist ? 1 : 0) | (fast_lm ? 2 : 0) | (kr_bit << 2) | (lat_tier ? 16 : 0) | (b1_tier ? 32 : 0) | (cap_df ? 64 : 0);
 
     // Wave 2C + Wave 5C: Decouple draft_top_p = 1.0f / draft_min_p = 0.0f / draft_top_k = 0 AND
     // decoupled draft temperature Td = stoch_draft_temp_scale * T (slot 0) from exact target
@@ -21551,7 +21568,10 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
 
         // 4. Full 40-block Tree-5 Verify + Fast LM Head + Exact Without-Replacement GPU Tree Leviathan!
         copy_i32_n_kernel<<<1, 32, 0, stream_>>>(d_verify_toks_, d_token_ids_, M_ver);
+        dflash_tap_row_start_ = 0;
+        dflash_capture_taps_ = cap_df;
         run_trunk_tree_on_stream(slot, d_kv_pos_, M_ver, kTree5PackedParents, kTree5PackedAncMasks);
+        dflash_capture_taps_ = false;
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * D,
             d_final_hidden_,
