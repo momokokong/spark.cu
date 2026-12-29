@@ -17,6 +17,7 @@
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
 #include "image_decode.hpp"
 #pragma GCC diagnostic warning "-Wunknown-pragmas"
+#include "zh_tw_tables.hpp"
 
 #include <memory>
 #include <cuda_runtime.h>
@@ -277,14 +278,20 @@ static const char* moe_quant_mode_str(chonk::MoeQuantMode m) {
     }
 }
 
-// Returns true if token is Special, ASCII, Latin-1/Latin-Extended-A/B (French/Portuguese/Spanish/German/
-// Italian/Polish/Nordic: é è ç ã ñ ü ß œ æ ...), or common UTF-8 punctuation (— – ’ “ ” … €).
-// Covers 141,143 / 262,144 Tekken v15 tokens in Band 0; all remaining Unicode (CJK/Cyrillic/Arabic/Emoji)
-// lives in Band 1 of the full-262K W2 head so NO language ever falls back to slow INT4 LM head!
-static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
-    if (id < tok.num_special_tokens()) return true;
+// Wave 7B + Tier-1-zhTW Band-0 reordering for 3-Tier FR-Spec 32K:
+//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K draft shortlist
+//   1 = Tier-1-zhTW: Traditional/shared CJK (ZERO Simplified-only codepoints!) + CJK Punct /
+//       Fullwidth / Bopomofo / Symbols / Emoji / single raw byte >= 0x80 / partial UTF-8 pieces
+//   2 = Tier-2 (still in Band-0!): Western Latin + Extended Latin + Simplified-only CJK tokens
+//  -1 = Band-1 Other UTF-8 (Japanese Kana, Korean Hangul, Cyrillic, Arabic, Indic -> full-262K fallback!)
+static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return 0;
     std::string_view sv = tok.token_bytes(id, false);
     const size_t n = sv.size();
+    if (n == 0) return 0;
+    if (n == 1) return (static_cast<unsigned char>(sv[0]) < 0x80u) ? 0 : 1;
+    bool has_t1 = false;
+    bool has_t2 = false;
     for (size_t i = 0; i < n; ) {
         const unsigned char b0 = static_cast<unsigned char>(sv[i]);
         if (b0 < 0x80u) {
@@ -293,24 +300,75 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
         }
         if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) ? 1 : -1;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
-            if (cp >= 0x0080u && cp <= 0x024Fu) { i += 2; continue; }
-            return false;
+            if (cp >= 0x0080u && cp <= 0x024Fu) {
+                has_t2 = true; i += 2; continue;
+            }
+            return -1;
         }
         if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
             const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
             const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
             const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
                                  (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
                                  static_cast<uint32_t>(b2 & 0x3Fu));
+            if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
             if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
-            return false;
+            if ((cp >= 0x2100u && cp <= 0x27BFu) || (cp >= 0x2900u && cp <= 0x2BFFu) ||
+                (cp >= 0x2E80u && cp <= 0x2FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
+                (cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                (cp >= 0xFE00u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
+                if (chonk::is_simp_only_codepoint(cp)) {
+                    has_t2 = true;
+                } else {
+                    has_t1 = true;
+                }
+                i += 3; continue;
+            }
+            return -1;
         }
-        return false;
+        if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b3 & 0x3Fu));
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
+                return (b0 >= 0xE2u) ? 1 : -1;
+            }
+            if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
+                has_t1 = true; i += 4; continue;
+            }
+            return -1;
+        }
+        if (b0 >= 0xE2u || (b0 >= 0x80u && b0 <= 0xBFu)) {
+            has_t1 = true;
+            ++i;
+            continue;
+        }
+        return -1;
     }
-    return true;
+    if (has_t2) return 2;
+    if (has_t1) return 1;
+    return 0;
+}
+
+static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    return classify_band0_token(tok, id) >= 0;
 }
 
 // V10.4: Prompt-level Band-0 eligibility check — detects both raw non-ASCII UTF-8 tokens
@@ -351,52 +409,6 @@ static bool prompt_allows_shortlist(const chonk::TekkenTokenizer& tok, const std
         }
     }
     return true;
-}
-
-// Wave 7B: Classify Band-0 tokens into 3 frequency tiers for FR-Spec + automatic Western-Latin expansion:
-//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K/24K draft shortlist
-//   1 = Tier-1 Western Latin (é è ê ç à ô œ ã õ á í ó ú ñ ü ß ...) -> front-loaded right after Tier-0!
-//   2 = Tier-2 Extended Latin (0x0100..0x024F minus œ/Œ)
-//  -1 = Band-1 Non-Latin UTF-8 (CJK / Cyrillic / Arabic / Emoji)
-static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
-    if (id < tok.num_special_tokens()) return 0;
-    std::string_view sv = tok.token_bytes(id, false);
-    const size_t n = sv.size();
-    bool has_west = false;
-    bool has_ext = false;
-    for (size_t i = 0; i < n; ) {
-        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
-        if (b0 < 0x80u) {
-            ++i;
-            continue;
-        }
-        if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) return -1;
-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
-            if ((cp >= 0x0080u && cp <= 0x00FFu) || cp == 0x0152u || cp == 0x0153u) {
-                has_west = true; i += 2; continue;
-            }
-            if (cp >= 0x0100u && cp <= 0x024Fu) {
-                has_ext = true; i += 2; continue;
-            }
-            return -1;
-        }
-        if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
-            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
-            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return -1;
-            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
-                                 static_cast<uint32_t>(b2 & 0x3Fu));
-            if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
-            return -1;
-        }
-        return -1;
-    }
-    if (has_ext) return 2;
-    if (has_west) return 1;
-    return 0;
 }
 
 static std::vector<int32_t> build_tiered_vocab_shortlist(
@@ -4232,6 +4244,7 @@ int main(int argc, char** argv) {
     bool use_draft_shortlist = true;
     bool enable_vision = true;
     bool enable_think_guard = true;
+    float zh_tw_bias = 0.0f;
     std::string host = "0.0.0.0";
     int port = 8091;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
@@ -4686,6 +4699,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp-load") opts.load_mtp = false;
         else if (a == "--no-vision") enable_vision = false;
         else if (a == "--no-think-guard") enable_think_guard = false;
+        else if (a == "--zh-tw-bias" && i + 1 < argc) zh_tw_bias = std::stof(argv[++i]);
         else if (a == "--profile") profile_mode = true;
         else if (a == "--profile-prefill") profile_prefill_mode = true;
         else if (a == "--serve") serve_mode = true;
@@ -4764,6 +4778,24 @@ int main(int argc, char** argv) {
             if (use_draft_shortlist && opts.draft_head != chonk::DraftHeadMode::None) {
                 opts.draft_shortlist_ids = build_tiered_vocab_shortlist(
                     tokenizer, opts.draft_vocab_size, opts.draft_shortlist_band0_size, opts.draft_shortlist_latin_size);
+            }
+            if (zh_tw_bias != 0.0f) {
+                const int V_tok = tokenizer.vocab_size();
+                const int n_spec = tokenizer.num_special_tokens();
+                opts.static_logit_bias.assign(static_cast<size_t>(V_tok), 0.0f);
+                int n_simp = 0, n_phrase = 0;
+                for (int32_t id = n_spec; id < V_tok; ++id) {
+                    const int cls = chonk::classify_zh_tw_bias_token(tokenizer.token_bytes(id, false));
+                    if (cls == 2) {
+                        opts.static_logit_bias[id] = zh_tw_bias;
+                        ++n_simp;
+                    } else if (cls == 1) {
+                        opts.static_logit_bias[id] = 0.5f * zh_tw_bias;
+                        ++n_phrase;
+                    }
+                }
+                std::printf("[zh-TW Bias] Enabled: simp_char_bias=%.2f (%d tokens), cn_it_phrase_bias=%.2f (%d tokens)\n",
+                            zh_tw_bias, n_simp, 0.5f * zh_tw_bias, n_phrase);
             }
         } else if (serve_mode || !prompt_text.empty()) {
             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);
