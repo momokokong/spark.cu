@@ -1,0 +1,72 @@
+{
+  "label": "ab_run24b_v1103_acsi_e3",
+  "mem_start_mib": 21369,
+  "vision_single": {
+    "status": 200,
+    "elapsed_s": 3.06,
+    "prompt_tokens": 419,
+    "completion_tokens": 333,
+    "ocr_hits": [
+      "Watchdog",
+      "自癒報告",
+      "65a9",
+      "Qwen4",
+      "Basalt",
+      "v0.7.1",
+      "DFlash2-TC-v1",
+      "10:30 PM",
+      "Menu",
+      "Message"
+    ],
+    "ocr_misses": [],
+    "pass": true,
+    "text": "Watchdog 自癒報告： 65a9 主力 Qwen4 (Basalt  \nv0.7.1 + Vision + DFlash2-TC-v1) 異常已自動重啟恢復 ✅\n\n10:30 PM\n\nMenu  \nMessage",
+    "reasoning_chars": 794
+  },
+  "vision_adjacent_2": {
+    "status": 200,
+    "elapsed_s": 1.14,
+    "prompt_tokens": 797,
+    "completion_tokens": 58,
+    "pass": true,
+    "text": "是的，兩張圖片相同。"
+  },
+  "vision_two_different": {
+    "status": 200,
+    "elapsed_s": 2.47,
+    "prompt_tokens": 501,
+    "has_circle": true,
+    "has_shot": true,
+    "pass": true,
+    "text": "- **第一張圖**：藍色背景上有一個**紅色圓形**。\n- **第二張圖**：標題文字為「**Watchdog 自癒報告：65a9 主力 Qwen4（Basalt v0.7.1 + Vision + DFlash2-TC-v1）異常已自動重啟恢復**」，右側有綠色勾選圖示；時間為 **10:30 PM**。"
+  },
+  "oc_vision_ocr": {
+    "status": 200,
+    "elapsed_s": 2.18,
+    "prompt_tokens": 419,
+    "ocr_hits": [
+      "Watchdog",
+      "自癒報告",
+      "65a9",
+      "Qwen4",
+      "Basalt",
+      "v0.7.1",
+      "DFlash2-TC-v1",
+      "10:30 PM",
+      "Menu",
+      "Message"
+    ],
+    "ocr_misses": [],
+    "pass": true,
+    "text": "Watchdog 自癒報告：65a9 主力 Qwen4 (Basalt  \nv0.7.1 + Vision + DFlash2-TC-v1) 異常已自動重啟恢復 ✅\n\n10:30 PM\n\nMenu  \nMessage"
+  },
+  "post_vision_decode": {
+    "status": 200,
+    "ctok": 512,
+    "total_s": 5.54,
+    "decode_tps": 95.08,
+    "mem_avail_mib": 21309
+  },
+  "mem_end_mib": 21309,
+  "all_vision_passed": true
+}

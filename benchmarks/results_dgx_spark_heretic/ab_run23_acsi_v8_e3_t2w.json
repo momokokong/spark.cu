@@ -1,0 +1,101 @@
+{
+  "timestamp": "2026-12-29T01:07:18Z",
+  "url": "http://127.0.0.1:8889",
+  "model": "deepseek-v4-flash-dspark",
+  "effort": "low",
+  "tech2wild": {
+    "temperature": 0.0,
+    "effort": "low",
+    "max_tokens": 600,
+    "levels": {
+      "C1": {
+        "concurrency": 1,
+        "requests": 10,
+        "per_stream_median_tps": 125.65,
+        "agg_tps": 113.92,
+        "ttft_median_ms": 147.5,
+        "total_tokens": 2475,
+        "wall_s": 21.73,
+        "by_category_tps": {
+          "coding": 117.71,
+          "reasoning": 122.02,
+          "json": 136.54,
+          "html": 137.3,
+          "prose": 129.28,
+          "narrative": 121.62,
+          "summary": 114.07,
+          "format": 155.11,
+          "sql": 114.36,
+          "math": 143.33
+        },
+        "mtp": null
+      },
+      "C2": {
+        "concurrency": 2,
+        "requests": 20,
+        "per_stream_median_tps": 82.91,
+        "agg_tps": 156.71,
+        "ttft_median_ms": 70.9,
+        "total_tokens": 4833,
+        "wall_s": 30.84,
+        "by_category_tps": {
+          "coding": 82.91,
+          "reasoning": 81.11,
+          "json": 94.61,
+          "html": 92.4,
+          "prose": 79.98,
+          "narrative": 78.21,
+          "summary": 73.69,
+          "format": 101.41,
+          "sql": 82.09,
+          "math": 118.06
+        },
+        "mtp": null
+      },
+      "C3": {
+        "concurrency": 3,
+        "requests": 30,
+        "per_stream_median_tps": 67.25,
+        "agg_tps": 188.86,
+        "ttft_median_ms": 108.6,
+        "total_tokens": 7337,
+        "wall_s": 38.85,
+        "by_category_tps": {
+          "coding": 66.94,
+          "reasoning": 62.14,
+          "json": 78.78,
+          "html": 74.94,
+          "prose": 64.59,
+          "narrative": 61.41,
+          "summary": 58.72,
+          "format": 77.5,
+          "sql": 61.45,
+          "math": 78.47
+        },
+        "mtp": null
+      },
+      "C4": {
+        "concurrency": 4,
+        "requests": 40,
+        "per_stream_median_tps": 57.23,
+        "agg_tps": 214.2,
+        "ttft_median_ms": 94.0,
+        "total_tokens": 9746,
+        "wall_s": 45.5,
+        "by_category_tps": {
+          "coding": 57.64,
+          "reasoning": 58.25,
+          "json": 59.58,
+          "html": 60.4,
+          "prose": 54.65,
+          "narrative": 53.67,
+          "summary": 52.89,
+          "format": 59.0,
+          "sql": 53.67,
+          "math": 63.31
+        },
+        "mtp": null
+      }
+    }
+  }
+}
