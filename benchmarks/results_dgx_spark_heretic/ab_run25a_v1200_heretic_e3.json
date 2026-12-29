@@ -1,0 +1,345 @@
+{
+  "label": "ab_run25a_v1200_heretic_e3",
+  "mem_avail_gib_start": 22.58,
+  "cases": {
+    "zh_prose_low_t0": {
+      "median_gen_tok_s": 94.31,
+      "max_gen_tok_s": 97.04,
+      "median_e2e_tok_s": 93.86,
+      "median_ttft_ms": 36.3,
+      "median_ctok": 512,
+      "ptok": 110,
+      "sample_content": "在 **GB10 的統一記憶體架構**下，MoE 模型單路（Batch Size = 1）Decode 的主要限制通常是：**模型權重與啟動狀態必須從記憶體搬到 GPU，而非 GPU 算力不足**。這與 Pre-fill 或大 Batch 推論的瓶頸性質不同。\n\n## 一、GB10 為何特別適合理解這個瓶頸？\n\nGB10 採用 **Grace Blackwell Superchip** 架構，CPU 與 GPU 共用統一記憶體，並透過",
+      "sample_reasoning": "I'll respond in Traditional Chinese, detailed technical. Should understand NVIDIA GB10 unified memory architecture, MoE single-route Decode memory bandwidth vs compute, compare MXFP4-S2 and NVFP4 bandwidth differences and use cases. Should be precise. Should research from knowledge no tools. Should clarify GB10 Grace Blackwell Superchip? GB10 in DGX Spark, 20-core Arm Neoverse V2 + Blackwell GPU, ",
+      "runs": [
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.1775,
+          "total_s": 5.7636,
+          "gen_tok_s": 91.48,
+          "e2e_tok_s": 88.83,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.0363,
+          "total_s": 5.4547,
+          "gen_tok_s": 94.31,
+          "e2e_tok_s": 93.86,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 110,
+          "ctok": 512,
+          "ttft_s": 0.0353,
+          "total_s": 5.3012,
+          "gen_tok_s": 97.04,
+          "e2e_tok_s": 96.58,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "zh_prose_high_t0": {
+      "median_gen_tok_s": 87.15,
+      "max_gen_tok_s": 88.54,
+      "median_e2e_tok_s": 86.27,
+      "median_ttft_ms": 103.3,
+      "median_ctok": 768,
+      "ptok": 105,
+      "sample_content": "以下以「本地單機、GPU 推論為核心」的架構為例。整體流程為：\n\n**API 入口 → 請求正規化與多模態前處理 → OCR Worker → 連續批次排程器 → KV 快取管理器 → 本地模型推論 → 串流回應**\n\n## 五個關鍵瓶頸與工程解法\n\n### 1. 高併發時，GPU 算力與記憶體頻寬不足，批次越大延遲越高\n\n**瓶頸說明**  \n靜態批次會因短請求等待長請求，造成頭部封鎖；但批次過大又會降低 GPU 利用率，並增加解碼階段的延遲。長上下文還會放大 KV 快取的記憶體存取壓力。\n\n**具體解法**\n- 採用**連續批次處理（Continuous Batching）**：新請求加入、",
+      "sample_reasoning": "I need respond in Traditional Chinese (Taiwan). User asks design low latency local AI assistant scheduling system: high concurrency requests, long context KV cache sharing, multimodal image OCR expansion. List five key bottlenecks and concrete engineering solutions. Should have rigorous system architecture analysis. Should probably have five bottlenecks with solutions, perhaps architecture overvie",
+      "runs": [
+        {
+          "ptok": 105,
+          "ctok": 768,
+          "ttft_s": 0.1712,
+          "total_s": 9.1158,
+          "gen_tok_s": 85.75,
+          "e2e_tok_s": 84.25,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 105,
+          "ctok": 768,
+          "ttft_s": 0.0354,
+          "total_s": 8.6984,
+          "gen_tok_s": 88.54,
+          "e2e_tok_s": 88.29,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "openclaw_zh_emoji_t1": {
+      "median_gen_tok_s": 87.08,
+      "max_gen_tok_s": 88.62,
+      "median_e2e_tok_s": 86.55,
+      "median_ttft_ms": 29.8,
+      "median_ctok": 512,
+      "ptok": 233,
+      "sample_content": "## DGX Spark 服務升級前檢查清單\n\n### 1. 記憶體餘裕\n- [ ] 記錄升級前的記憶體總量、已使用量、可用量與 Swap 使用情況。\n- [ ] 以實際尖峰負載計算，升級後仍預留 **至少 20% 可用記憶體**，並扣除模型、快取與日誌增量。\n- [ ] 確認服務與容器沒有重複載入模型，近期無 OOM、Swapping 或記憶體接近上限的告警",
+      "sample_reasoning": "I need respond in Traditional Chinese, concise practical, no tool. I'll write checklist for DGX Spark service upgrade with four sections memory margin, scheduling protection, rollback plan, smoke tests. Should understand DGX Spark likely NVIDIA DGX Spark (GB10 Grace Blackwell superchip, 128GB unified memory perhaps models). Should avoid assumptions? I can give checklist with commands perhaps usefu",
+      "runs": [
+        {
+          "ptok": 233,
+          "ctok": 512,
+          "ttft_s": 0.1812,
+          "total_s": 5.9475,
+          "gen_tok_s": 88.62,
+          "e2e_tok_s": 86.09,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 233,
+          "ctok": 512,
+          "ttft_s": 0.0298,
+          "total_s": 5.8977,
+          "gen_tok_s": 87.08,
+          "e2e_tok_s": 86.81,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 233,
+          "ctok": 512,
+          "ttft_s": 0.0298,
+          "total_s": 5.9156,
+          "gen_tok_s": 86.82,
+          "e2e_tok_s": 86.55,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "zh_code_t1": {
+      "median_gen_tok_s": 97.22,
+      "max_gen_tok_s": 98.38,
+      "median_e2e_tok_s": 95.88,
+      "median_ttft_ms": 82.6,
+      "median_ctok": 512,
+      "ptok": 75,
+      "sample_content": "以下實作使用 `OrderedDict` 維護 LRU 順序，並以 `RLock` 確保執行緒安全。**TTL 為固定有效期限**：`get` 不會延長 TTL，過期項目會在存取或寫入時清除；容量超過 `maxsize` 時，淘汰最久未使用的項目。\n\n```python\nfrom __future__ import annotations\n\nimport threading\nimport time\nfrom collections import OrderedDict\nfrom typing import Generic, TypeVar\n\nK = TypeVar(\"K\")\nV = TypeVar(\"V\")\n_MISSING",
+      "sample_reasoning": "I need respond in Traditional Chinese (Taiwan), brief explanation and directly executable Python code. I'll implement thread-safe TTL + max capacity LRU cache class, short test example. Should carefully design robust, correct. Should probably have Python 3.9+ maybe 3.10. I'll explain O(1), locks, lazy expiry, capacity, TTL optional. Should decide semantics: get refreshes TTL? Common LRU TTL cache ",
+      "runs": [
+        {
+          "ptok": 75,
+          "ctok": 512,
+          "ttft_s": 0.1354,
+          "total_s": 5.3296,
+          "gen_tok_s": 98.38,
+          "e2e_tok_s": 96.07,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 75,
+          "ctok": 512,
+          "ttft_s": 0.0298,
+          "total_s": 5.35,
+          "gen_tok_s": 96.05,
+          "e2e_tok_s": 95.7,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "en_code_t0": {
+      "median_gen_tok_s": 98.51,
+      "max_gen_tok_s": 103.87,
+      "median_e2e_tok_s": 98.0,
+      "median_ttft_ms": 30.4,
+      "median_ctok": 512,
+      "ptok": 66,
+      "sample_content": "```cpp\n#include <atomic>\n#include <cstddef>\n#include <utility>\n\ntemplate <typename T, std::size_t Capacity>\nclass SpscRingBuffer {\n    static_assert(Capacity > 0);\n    static_assert(Capacity <= (std::size_t{1} << (sizeof(std::size_t) * 8 - 1)),\n                  \"Capacity must be less than half the counter range\");\n\n    struct Slot {\n        // Storage only; synchronization is provided by the index atomics.\n        alignas(T) unsigned char storage[sizeof(T)];\n    };\n\npublic:\n    SpscRingBuffer() = default;\n\n    Sps",
+      "sample_reasoning": "I'll craft a response implementing lock-free SPSC ring buffer C++17 proper acquire/release, explain relaxed loads owning index, minimal unit test. Should think deeply correctness. I'll provide code robust. Should decide design. Classic SPSC ring buffer with head/tail atomic size_t, capacity N, slots N perhaps one empty or N+1. Producer writes slot then release store tail (write index), consumer ac",
+      "runs": [
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.1423,
+          "total_s": 5.3296,
+          "gen_tok_s": 98.51,
+          "e2e_tok_s": 96.07,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.0304,
+          "total_s": 4.9499,
+          "gen_tok_s": 103.87,
+          "e2e_tok_s": 103.44,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 66,
+          "ctok": 512,
+          "ttft_s": 0.0299,
+          "total_s": 5.2246,
+          "gen_tok_s": 98.37,
+          "e2e_tok_s": 98.0,
+          "tool_calls": 0
+        }
+      ]
+    },
+    "ja_fallback_t0": {
+      "median_gen_tok_s": 72.04,
+      "max_gen_tok_s": 72.65,
+      "median_e2e_tok_s": 69.8,
+      "median_ttft_ms": 128.3,
+      "median_ctok": 256,
+      "ptok": 63,
+      "sample_content": "LLMの推論では、**トークンを1つ生成するたびにモデルの重みを読み直す**必要があります。デコード時は計算量に対して重みの読み込み量が大きく、通常は計算機の演算性能より**メモリ帯域幅**がボトルネックになります。バッチ化で効",
+      "sample_reasoning": "I'll respond in Japanese, concise accurate. I'll explain memory bandwidth bottleneck inference and speculative decoding improvement. Should think details. LLM inference autoregressive decode, weights read each token, activations/KV cache smaller, arithmetic intensity low, memory-bound. Batching helps but limited. Speculative decoding: small draft model generates k tokens, large target verifies in ",
+      "runs": [
+        {
+          "ptok": 63,
+          "ctok": 256,
+          "ttft_s": 0.1316,
+          "total_s": 3.7014,
+          "gen_tok_s": 71.43,
+          "e2e_tok_s": 69.16,
+          "tool_calls": 0
+        },
+        {
+          "ptok": 63,
+          "ctok": 256,
+          "ttft_s": 0.1251,
+          "total_s": 3.635,
+          "gen_tok_s": 72.65,
+          "e2e_tok_s": 70.43,
+          "tool_calls": 0
+        }
+      ]
+    }
+  },
+  "conc_4_zh": {
+    "wall_s": 8.495,
+    "total_ctok": 1536,
+    "agg_tok_s": 180.8,
+    "per_req": [
+      {
+        "ptok": 70,
+        "ctok": 384,
+        "ttft_s": 0.2763,
+        "total_s": 7.8963,
+        "gen_tok_s": 50.26,
+        "e2e_tok_s": 48.63,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 61,
+        "ctok": 384,
+        "ttft_s": 0.2755,
+        "total_s": 7.7524,
+        "gen_tok_s": 51.22,
+        "e2e_tok_s": 49.53,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 64,
+        "ctok": 384,
+        "ttft_s": 0.2746,
+        "total_s": 8.206,
+        "gen_tok_s": 48.29,
+        "e2e_tok_s": 46.79,
+        "tool_calls": 0
+      },
+      {
+        "ptok": 62,
+        "ctok": 384,
+        "ttft_s": 0.2736,
+        "total_s": 8.4868,
+        "gen_tok_s": 46.63,
+        "e2e_tok_s": 45.25,
+        "tool_calls": 0
+      }
+    ]
+  },
+  "mem_avail_gib_end": 22.22,
+  "metrics_delta": {
+    "spark_cu_prompt_tokens_total": 1970.0,
+    "vllm:prompt_tokens_total": 1970.0,
+    "vllm:prompt_tokens_cached_total": 998.0,
+    "vllm:request_prefill_kv_computed_tokens_sum": 972.0,
+    "spark_cu_completion_tokens_total": 9216.0,
+    "vllm:generation_tokens_total": 9216.0,
+    "spark_cu_decode_tokens_per_second": -52.0282,
+    "spark_cu_avg_decode_tokens_per_second": -23.4209,
+    "spark_cu_prefill_tokens_per_second": 1008.8945,
+    "spark_cu_avg_prefill_tokens_per_second": 453.6348,
+    "spark_cu_mtp_acceptance_rate": -0.1484,
+    "vllm:spec_decode_draft_acceptance_rate": -0.1484,
+    "spark_cu_mtp_accepted_total": 4666.0,
+    "spark_cu_mtp_proposed_total": 13863.0,
+    "spark_cu_cached_prefix_tokens_total": 998.0,
+    "spark_cu_kv_pool_used_tokens": 10880.0,
+    "kv_pool_used_tokens": 10880.0,
+    "spark_cu_kv_pool_total_tokens": 0.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.005\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.01\",model_name=\"deepseek-v4-flash-dspark\"}": 8.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.025\",model_name=\"deepseek-v4-flash-dspark\"}": 8.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.05\",model_name=\"deepseek-v4-flash-dspark\"}": 8.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.1\",model_name=\"deepseek-v4-flash-dspark\"}": 10.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.25\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"0.5\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"1\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"2\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"5\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"10\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"30\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"60\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"120\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"300\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:time_to_first_token_seconds_sum{model_name=\"deepseek-v4-flash-dspark\"}": 1.704,
+    "vllm:time_to_first_token_seconds_count{model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"1\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_prompt_tokens_bucket{le=\"8\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_prompt_tokens_bucket{le=\"16\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_prompt_tokens_bucket{le=\"32\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_prompt_tokens_bucket{le=\"64\",model_name=\"deepseek-v4-flash-dspark\"}": 5.0,
+    "vllm:request_prompt_tokens_bucket{le=\"128\",model_name=\"deepseek-v4-flash-dspark\"}": 16.0,
+    "vllm:request_prompt_tokens_bucket{le=\"256\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"512\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"1024\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"2048\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"4096\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"8192\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"16384\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"32768\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"65536\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"131072\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"262144\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"524288\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"1048576\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_bucket{le=\"+Inf\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_prompt_tokens_sum{model_name=\"deepseek-v4-flash-dspark\"}": 1970.0,
+    "vllm:request_prompt_tokens_count{model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"1\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"8\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"16\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"32\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"64\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"128\",model_name=\"deepseek-v4-flash-dspark\"}": 0.0,
+    "vllm:request_generation_tokens_bucket{le=\"256\",model_name=\"deepseek-v4-flash-dspark\"}": 2.0,
+    "vllm:request_generation_tokens_bucket{le=\"512\",model_name=\"deepseek-v4-flash-dspark\"}": 17.0,
+    "vllm:request_generation_tokens_bucket{le=\"1024\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"2048\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"4096\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"8192\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"16384\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"32768\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"65536\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"131072\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"262144\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"524288\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"1048576\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_bucket{le=\"+Inf\",model_name=\"deepseek-v4-flash-dspark\"}": 19.0,
+    "vllm:request_generation_tokens_sum{model_name=\"deepseek-v4-flash-dspark\"}": 9216.0,
+    "vllm:request_generation_tokens_count{model_name=\"deepseek-v4-flash-dspark\"}": 19.0
+  },
+  "metrics_raw_after": {
+    "spark_cu_mtp_acceptance_rate": 0.337328644225938,
+    "vllm:spec_decode_draft_acceptance_rate": 0.337328644225938,
+    "spark_cu_mtp_accepted_total": 4700.0,
+    "spark_cu_mtp_proposed_total": 13933.0
+  }
+}
