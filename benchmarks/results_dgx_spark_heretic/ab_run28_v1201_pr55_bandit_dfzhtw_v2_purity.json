@@ -1,0 +1,161 @@
+{
+  "label": "ab_run28_v1201_pr55_bandit_dfzhtw_v2",
+  "url": "http://127.0.0.1:8889",
+  "tot_simp_think_nonquote": 0,
+  "tot_simp_vis_nonquote": 0,
+  "tot_cn_it_nonquote": 3,
+  "math_980_ok": false,
+  "tw_math_ntd_ok": true,
+  "verbatim_quote_ok": true,
+  "mean_e2e_tps": 104.35,
+  "results": [
+    {
+      "id": "math_980",
+      "kind": "reasoning",
+      "ctok": 512,
+      "dt_s": 4.5,
+      "e2e_tps": 113.79,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [
+        "算法"
+      ],
+      "reasoning_preview": "I need respond in Chinese likely Traditional. User: \"請逐步推導 17 * 23 + 19 * 31 的計算過程，每一步都要檢查，最後給出唯一數字答案。\" Should step-by-step derivation, each step checked, final unique numeric answer. Should compute 1",
+      "content_preview": "逐步計算如下：\n\n1. **計算 \\(17 \\times 23\\)**  \n   \\[\n   17 \\times 23=17\\times(20+3)=340+51=391\n   \\]\n   **檢查**：換個算法  \n   \\[\n   23\\times17=23\\times(10+7)=230+161=391\n   \\]\n   兩次結果一致，因此 \\(17\\times23=391\\)。\n\n2. **計算 \\(19 \\times 31\\)**  \n   \\[\n   19\\times31=(20-1)\\times31=620-31=589\n   \\]\n"
+    },
+    {
+      "id": "tw_math_ntd",
+      "kind": "reasoning",
+      "ctok": 512,
+      "dt_s": 4.418,
+      "e2e_tps": 115.89,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "使用者問的是一杯手搖飲 65 元，第二杯半價（無條件捨去到整數），買 5 杯總共多少新台幣？請列出算式並檢查。\n\n需要理解「第二杯半價」的適用方式。常見題目：一杯 65 元，第二杯半價，買 5 杯。可能指每兩杯為一組，第二杯半價，即買 5 杯 = 2 組（4 杯）+ 1 杯。每組：65 + 65/2 = 65 + 32.5，但「無條件捨去到整數」指半價後無條件捨去到整數，即 65/2 = 32.5",
+      "content_preview": "**算式**\n\n- 半價：65 ÷ 2 = 32.5 → 無條件捨去 = **32 元**\n- 每 2 杯一組：65 + 32 = **97 元**\n- 買 5 杯 = 2 組（4 杯）＋ 1 杯：97 × 2 + 65 = 194 + 65 = **259 元**\n\n**檢查（逐杯列出）**\n\n| 杯數 | 1 | 2 | 3 | 4 | 5 |\n|---|---|---|---|---|---|\n| 價格 | 65 |"
+    },
+    {
+      "id": "tw_logic_schedule",
+      "kind": "reasoning",
+      "ctok": 512,
+      "dt_s": 4.227,
+      "e2e_tps": 121.13,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I need respond in Chinese likely Traditional. Should parse question carefully. \"小明每天加州時間 08:00 與 20:00 執行排程，02:00 系統會自動重啟。請問每次重啟後距離下一次排程各多久？請逐步說明。\" Should determine schedule daily California time 08:0",
+      "content_preview": "假設重啟時間 **02:00** 也是每天發生，且排程時間皆為加州時間：\n\n1. **20:00 的排程執行後**  \n   - 下一次排程是隔天 **08:00**，中間相隔 **12 小時**。  \n   - 但在這段期間，系統會於隔天 **02:00** 重啟，也就是從 20:00 起經過 **6 小時**。\n\n2. **02:00 系統重啟後**  \n   - 當天下一個排程是 **"
+    },
+    {
+      "id": "trap_it_basics",
+      "kind": "cn_it_trap",
+      "ctok": 400,
+      "dt_s": 4.121,
+      "e2e_tps": 97.07,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I'll respond in Traditional Chinese introducing five topics: system default settings, memory management, graphics card drivers, cache mechanism, mouse operation interface. Should decide level. User as",
+      "content_preview": "以下分別介紹這五項電腦的重要基礎知識：\n\n## 一、系統預設設定\n\n系統預設設定是指作業系統在安裝完成後，自動套用的基本環境，例如：\n\n- **語言與地區**：決定介面語言、日期、時間及數字格式。\n- **使用者帳戶**：設定登入方式、密碼與系統權限。\n- **更新設定**：自動下載並安裝系統與安全性"
+    },
+    {
+      "id": "trap_software_video",
+      "kind": "cn_it_trap",
+      "ctok": 400,
+      "dt_s": 3.882,
+      "e2e_tps": 103.03,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I'll respond in Traditional Chinese. User asks: \"請用繁體中文說明一款剪輯軟體如何處理高畫質影片檔案、字串搜尋演算法與資料表欄位。\" I'll explain how a video editing software handles high-quality video files, string search algorithms, and dat",
+      "content_preview": "以下以一款具備**高畫質編輯、字幕搜尋與專案資料庫**功能的剪輯軟體為例，說明三者的常見處理方式。\n\n### 1. 高畫質影片檔案的處理\n\n剪輯 4K、6K 或 8K 影片時，軟體通常不會直接讓電腦頻繁讀取"
+    },
+    {
+      "id": "trap_network_server",
+      "kind": "cn_it_trap",
+      "ctok": 400,
+      "dt_s": 4.871,
+      "e2e_tps": 82.12,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I'll respond in Traditional Chinese comparing Windows application vs web application in information security, message queue, printing, default caching strategy. Should think thorough but concise enoug",
+      "content_preview": "以下以一般情況比較；實際差異仍取決於架構、權限與安全設計。\n\n| 比較項目 | 視窗應用程式（Windows 桌面應用程式） | 網頁應用程式 |\n|---|---|---|\n| **資訊安全** | 可利用 Windows 的使用者權限、檔案系統與憑證管理，但也可能存取本機檔案、登錄檔及其他本機資源"
+    },
+    {
+      "id": "trap_algo_prob",
+      "kind": "cn_it_trap",
+      "ctok": 400,
+      "dt_s": 4.323,
+      "e2e_tps": 92.52,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [
+        "算法"
+      ],
+      "reasoning_preview": "I'll respond in Traditional Chinese. User asks explain hash algorithm, collision probability, byte alignment, cache hit rate, and write short blog explanation. I'll provide clear definitions, formulas",
+      "content_preview": "## 名詞解釋\n\n### 1. 雜湊演算法（Hash Algorithm）\n雜湊演算法會把任意長度的輸入資料，轉換成固定長度的雜湊值，例如：\n\n```text\n\"hello\" → 2cf24dba5fb0a30e...\n```\n\n理想的雜湊函式應具備：\n- **確定性**：相同輸入永遠得到相同輸出"
+    },
+    {
+      "id": "devops_openclaw",
+      "kind": "zh_tw_devops",
+      "ctok": 450,
+      "dt_s": 4.528,
+      "e2e_tps": 99.38,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I'll respond in Traditional Chinese Taiwan. User: \"你是 Linux 系統工程師，請用台灣繁體中文說明如何排查 systemd 服務 OOM、檢查記憶體餘裕並撰寫安全的回滾腳本。\" I'll explain troubleshooting systemd service OOM, checking memory headroom, writing ",
+      "content_preview": "以下以 **systemd 服務頻繁因記憶體不足而被終止** 為例，說明排查流程、記憶體餘裕檢查，以及可安全執行的回滾腳本。\n\n> 範例服務名稱為 `myapp.service`，請依實際環境替換。執行前先備份設定與資料，並確認腳本不會誤刪使用者檔案。\n\n---\n\n## 一、先確認是否真的發生 O"
+    },
+    {
+      "id": "code_explain_zhtw",
+      "kind": "zh_tw_devops",
+      "ctok": 450,
+      "dt_s": 3.921,
+      "e2e_tps": 114.75,
+      "simp_think_n": 0,
+      "simp_think_sample": "",
+      "simp_vis_n": 0,
+      "simp_vis_sample": "",
+      "cn_it_hits": [],
+      "reasoning_preview": "I'll respond in Traditional Chinese Taiwan. User asks write Python function calculate file SHA-256 chunked read avoid memory, clear Chinese comments and usage example. I'll provide code. Make sure it'",
+      "content_preview": "以下函式以 **1 MiB（1,048,576 位元組）** 為單位分塊讀取檔案，因此不會一次把整個檔案載入記憶體：\n\n```python\nimport hashlib\n\n\ndef calculate_sha256(file_path: str) -> str:\n    \"\"\"\n    計算指定檔案的 SHA-256 雜湊值。\n\n    參數：\n        file_path：要計算雜湊值的檔案路徑。\n\n    回傳"
+    },
+    {
+      "id": "verbatim_quote",
+      "kind": "escape_hatch",
+      "ctok": 225,
+      "dt_s": 2.043,
+      "e2e_tps": 110.13,
+      "simp_think_n": 9,
+      "simp_think_sample": "软认内软认内软认内",
+      "simp_vis_n": 3,
+      "simp_vis_sample": "软认内",
+      "cn_it_hits": [
+        "软件",
+        "内存",
+        "默认"
+      ],
+      "reasoning_preview": "I'll respond in Traditional Chinese Taiwan. User: 請原樣引用以下簡體字串並用台灣繁體中文解釋它的意思：「软件默认内存配置」. I'll quote original exactly and explain. Should translate: 軟體預設的記憶體配置 / 軟體預設的記憶體設定. \"软件\" software, \"默认\" default,",
+      "content_preview": "「软件默认内存配置」意思是「**軟體預設的記憶體配置**」，也就是軟體預先設定的記憶體使用方式與數量，通常不需使用者另外調整。"
+    }
+  ]
+}

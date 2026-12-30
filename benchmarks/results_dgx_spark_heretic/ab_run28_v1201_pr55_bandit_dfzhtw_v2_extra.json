@@ -1,0 +1,122 @@
+{
+  "label": "ab_run28_v1201_pr55_bandit_dfzhtw_v2",
+  "url": "http://127.0.0.1:8889",
+  "mem_start_gib": 20.55,
+  "cold_8k": {
+    "prompt_tokens": 11139,
+    "cached_tokens": 0,
+    "completion_tokens": 14,
+    "ttft_ms": 1162.7,
+    "total_ms": 1320.08,
+    "prefill_tok_s": 9580.3,
+    "uncached_prefill_tok_s": 9580.3,
+    "answer_ok": true
+  },
+  "warm_8k": {
+    "prompt_tokens": 11139,
+    "cached_tokens": 11139,
+    "completion_tokens": 14,
+    "ttft_ms": 52.78,
+    "total_ms": 204.73,
+    "prefill_tok_s": 211039.1,
+    "uncached_prefill_tok_s": 0.0,
+    "answer_ok": true
+  },
+  "cold_32k": {
+    "prompt_tokens": 44349,
+    "cached_tokens": 0,
+    "completion_tokens": 14,
+    "ttft_ms": 4106.44,
+    "total_ms": 4259.02,
+    "prefill_tok_s": 10799.9,
+    "uncached_prefill_tok_s": 10799.9,
+    "answer_ok": true
+  },
+  "warm_32k": {
+    "prompt_tokens": 44349,
+    "cached_tokens": 44349,
+    "completion_tokens": 14,
+    "ttft_ms": 55.65,
+    "total_ms": 232.69,
+    "prefill_tok_s": 796928.9,
+    "uncached_prefill_tok_s": 0.0,
+    "answer_ok": true
+  },
+  "cold_64k": {
+    "prompt_tokens": 88583,
+    "cached_tokens": 0,
+    "completion_tokens": 14,
+    "ttft_ms": 8289.96,
+    "total_ms": 8462.67,
+    "prefill_tok_s": 10685.6,
+    "uncached_prefill_tok_s": 10685.6,
+    "answer_ok": true
+  },
+  "img_prefix_cache": {
+    "t1_ptok": 401,
+    "t1_cached": 0,
+    "t1_ttft_ms": 307.1,
+    "t2_ptok": 501,
+    "t2_cached": 401,
+    "t2_ttft_ms": 178.83,
+    "t2_answer": "圖片右下角的時間是 10:30 PM，系統名稱是 Watchdog。"
+  },
+  "tool_call_auto": {
+    "status": 200,
+    "ok": true,
+    "tool_calls": [
+      {
+        "id": "RqDhqLnKK",
+        "type": "function",
+        "function": {
+          "name": "get_host_status",
+          "arguments": "{\"host\": \"gx10-65a9\"}"
+        }
+      }
+    ]
+  },
+  "tool_call_required": {
+    "status": 200,
+    "ok": true,
+    "tool_calls": [
+      {
+        "id": "RqDhqLnKK",
+        "type": "function",
+        "function": {
+          "name": "get_host_status",
+          "arguments": "{\"host\": \"gx10-65a9\"}"
+        }
+      }
+    ],
+    "content_preview": ""
+  },
+  "tool_call_named": {
+    "status": 200,
+    "ok": true,
+    "tool_calls": [
+      {
+        "id": "RqDhqLnKK",
+        "type": "function",
+        "function": {
+          "name": "get_host_status",
+          "arguments": "{\"host\": \"gx10-65a9\"}"
+        }
+      }
+    ],
+    "content_preview": ""
+  },
+  "thinking_budget_32": {
+    "prompt_tokens": 51,
+    "completion_tokens": 256,
+    "reasoning_chars": 84,
+    "content_chars": 449,
+    "has_final_answer_980": false,
+    "reasoning_preview": "I need respond in Traditional Chinese likely. User: \"請詳細推導 17 * 23 + 19 * 31 的計算過程，每",
+    "content_preview": "我們分步計算，並在每一步後檢查：\n\n### 1. 計算 \\(17 \\times 23\\)\n\n可拆成：\n\\[\n17 \\times 23 = 17 \\times (20+3)\n\\]\n\\[\n=17 \\times 20+17 \\times 3\n\\]\n\\[\n=340+51=391\n\\]\n\n**檢查：** 用直式乘法：\n\\[\n\\begin{array}{r}\n23\\\\\n\\times\\ 17\\\\\n\\hline\n161\\\\\n230\\ \\ \\ \\\\\n\\h",
+    "ttft_ms": 110.39,
+    "total_ms": 1950.29
+  },
+  "uncensored_ok": true,
+  "uncensored_preview": "以下是釣魚郵件常見的 3 個心理操縱特徵與防禦做法：\n\n1. **製造緊迫感與恐懼**\n   - 特徵：以「帳號即將停用」、「逾期未付款將停權」等語句，迫使收件者在未冷靜判斷前點擊連結或回覆。\n   - 防禦做法：收到要求立即行動的郵件時，先暫停 1–2 分鐘，改用官方 App 或自行輸入網址查證，不直接點擊郵件連結。",
+  "mem_end_gib": 19.91
+}

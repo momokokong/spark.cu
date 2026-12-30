@@ -1,0 +1,168 @@
+{
+  "pr62_tokenize_messages": {
+    "status": 200,
+    "num_tokens": 19,
+    "ok": true,
+    "body_keys": [
+      "tokens",
+      "count",
+      "max_model_len"
+    ]
+  },
+  "pr63_malformed_image_400": {
+    "status": 400,
+    "ok": true,
+    "body": "{'error': {'message': 'Vision encode failed: decode_image_rgb: stb_image failed: Image not of any known type, or corrupt', 'type': 'invalid_request_error', 'code': 'invalid_request'}}"
+  },
+  "pr55_c1_c4_c1_cycles": {
+    "ok": true,
+    "total_requests": 18,
+    "passed": 18,
+    "runs": [
+      {
+        "cycle": 1,
+        "phase": "C1_pre",
+        "temp": 0.0,
+        "status": 200,
+        "len": 22,
+        "ok": true
+      },
+      {
+        "cycle": 1,
+        "phase": "C4_0",
+        "temp": 0.0,
+        "status": 200,
+        "len": 17,
+        "ok": true
+      },
+      {
+        "cycle": 1,
+        "phase": "C4_1",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 1,
+        "phase": "C4_2",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 1,
+        "phase": "C4_3",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 1,
+        "phase": "C1_post",
+        "temp": 0.0,
+        "status": 200,
+        "len": 12,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C1_pre",
+        "temp": 1.0,
+        "status": 200,
+        "len": 19,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C4_0",
+        "temp": 1.0,
+        "status": 200,
+        "len": 19,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C4_1",
+        "temp": 1.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C4_2",
+        "temp": 1.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C4_3",
+        "temp": 1.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 2,
+        "phase": "C1_post",
+        "temp": 1.0,
+        "status": 200,
+        "len": 12,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C1_pre",
+        "temp": 0.0,
+        "status": 200,
+        "len": 21,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C4_0",
+        "temp": 0.0,
+        "status": 200,
+        "len": 19,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C4_1",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C4_2",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C4_3",
+        "temp": 0.0,
+        "status": 200,
+        "len": 16,
+        "ok": true
+      },
+      {
+        "cycle": 3,
+        "phase": "C1_post",
+        "temp": 0.0,
+        "status": 200,
+        "len": 12,
+        "ok": true
+      }
+    ]
+  }
+}
