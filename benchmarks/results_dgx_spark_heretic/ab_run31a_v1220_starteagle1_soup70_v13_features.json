@@ -1,0 +1,170 @@
+{
+  "label": "ab_run31a_v1220_starteagle1_soup70_v13",
+  "run_nonce": "f02c54",
+  "check1a_enable_thinking_false": {
+    "wall_s": 0.139,
+    "first_content_ms": 84.6,
+    "first_reasoning_ms": null,
+    "first_nonempty_kind": "content",
+    "first_chunk_has_content": true,
+    "max_visible_gap_ms": 31.6,
+    "reasoning_chars": 0,
+    "content_chars": 2,
+    "content_preview": "玉山",
+    "prompt_tokens": 33,
+    "completion_tokens": 2,
+    "chunks": 5,
+    "parse_errors": 0,
+    "finish_reasons": [
+      "stop"
+    ]
+  },
+  "check1b_thinking_false": {
+    "wall_s": 0.11,
+    "first_content_ms": 63.1,
+    "first_reasoning_ms": null,
+    "first_nonempty_kind": "content",
+    "first_chunk_has_content": true,
+    "max_visible_gap_ms": 23.1,
+    "reasoning_chars": 0,
+    "content_chars": 2,
+    "content_preview": "玉山",
+    "prompt_tokens": 33,
+    "completion_tokens": 2,
+    "chunks": 5,
+    "parse_errors": 0,
+    "finish_reasons": [
+      "stop"
+    ]
+  },
+  "check2_staggered_c4": {
+    "wall_s": 8.518,
+    "ttfts_ms": [
+      1613.1,
+      2382.7,
+      3133.7,
+      3890.8
+    ],
+    "max_visible_gap_ms": 1497.4,
+    "prompt_tokens_list": [
+      17042,
+      17042,
+      17042,
+      17042
+    ],
+    "parse_errors": 0,
+    "errors": [],
+    "streams": [
+      {
+        "wall_s": 8.188,
+        "first_content_ms": 1613.1,
+        "first_reasoning_ms": null,
+        "first_nonempty_kind": "content",
+        "first_chunk_has_content": true,
+        "max_visible_gap_ms": 1497.4,
+        "reasoning_chars": 0,
+        "content_chars": 83,
+        "content_preview": "1. 台北101：台北地標摩天大樓，頂樓觀景台可俯瞰整座城市。\n2. 士林夜市：台灣最大夜市之一，小吃與伴手禮琳瑯滿目。\n3. 中正紀念堂：紀念蔣介石的宏偉建築，廣場",
+        "prompt_tokens": 17042,
+        "completion_tokens": 80,
+        "chunks": 75,
+        "parse_errors": 0,
+        "finish_reasons": [
+          "length"
+        ],
+        "stream_idx": 0,
+        "send_offset_s": 0.001
+      },
+      {
+        "wall_s": 7.373,
+        "first_content_ms": 2382.7,
+        "first_reasoning_ms": null,
+        "first_nonempty_kind": "content",
+        "first_chunk_has_content": true,
+        "max_visible_gap_ms": 1489.4,
+        "reasoning_chars": 0,
+        "content_chars": 88,
+        "content_preview": "1. 台北101：台北地標摩天大樓，設有觀景台可俯瞰城市全景。\n2. 士林夜市：台北最大夜市，以小吃、服飾與熱鬧氛圍聞名。\n3. 國立故宮博物院：收藏大量中國歷代珍貴文物，是�",
+        "prompt_tokens": 17042,
+        "completion_tokens": 80,
+        "chunks": 76,
+        "parse_errors": 0,
+        "finish_reasons": [
+          "length"
+        ],
+        "stream_idx": 1,
+        "send_offset_s": 1.002
+      },
+      {
+        "wall_s": 6.344,
+        "first_content_ms": 3133.7,
+        "first_reasoning_ms": null,
+        "first_nonempty_kind": "content",
+        "first_chunk_has_content": true,
+        "max_visible_gap_ms": 1487.9,
+        "reasoning_chars": 0,
+        "content_chars": 92,
+        "content_preview": "1. 台北101：台北地標摩天大樓，設有觀景台可俯瞰城市全景。\n2. 士林夜市：台北最大夜市之一，以小吃、美食與購物聞名。\n3. 國立故宮博物院：收藏大量中國歷史文物，是台灣文化藝術的",
+        "prompt_tokens": 17042,
+        "completion_tokens": 80,
+        "chunks": 78,
+        "parse_errors": 0,
+        "finish_reasons": [
+          "length"
+        ],
+        "stream_idx": 2,
+        "send_offset_s": 2.003
+      },
+      {
+        "wall_s": 5.515,
+        "first_content_ms": 3890.8,
+        "first_reasoning_ms": null,
+        "first_nonempty_kind": "content",
+        "first_chunk_has_content": true,
+        "max_visible_gap_ms": 60.8,
+        "reasoning_chars": 0,
+        "content_chars": 84,
+        "content_preview": "1. 台北101：台北地標摩天大樓，頂樓觀景台可俯瞰整座城市。\n2. 士林夜市：台北最大夜市，小吃與伴手禮琳瑯滿目。\n3. 中正紀念堂：紀念蔣中正的宏偉建築，廣場衛兵交",
+        "prompt_tokens": 17042,
+        "completion_tokens": 80,
+        "chunks": 76,
+        "parse_errors": 0,
+        "finish_reasons": [
+          "length"
+        ],
+        "stream_idx": 3,
+        "send_offset_s": 3.003
+      }
+    ]
+  },
+  "check3_pr82_image_45k": {
+    "wall_s": 6.733,
+    "first_content_ms": 6543.8,
+    "first_reasoning_ms": null,
+    "first_nonempty_kind": "content",
+    "first_chunk_has_content": true,
+    "max_visible_gap_ms": 39.5,
+    "reasoning_chars": 0,
+    "content_chars": 54,
+    "content_preview": "The code is SPARK-PR82-CODE-7391 and the image is red.",
+    "prompt_tokens": 63114,
+    "completion_tokens": 18,
+    "chunks": 21,
+    "parse_errors": 0,
+    "finish_reasons": [
+      "stop"
+    ],
+    "mem_before_gib": 21.189,
+    "mem_min_gib": 20.823,
+    "mem_after_gib": 20.937,
+    "mem_drop_gib": 0.251,
+    "peak_drop_gib": 0.366,
+    "code_ok": true,
+    "color_ok": true
+  },
+  "check4_pr76_sse": {
+    "ok": true,
+    "total_parse_errors": 0,
+    "all_have_finish_reason": true
+  }
+}
